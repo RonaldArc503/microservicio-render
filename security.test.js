@@ -1,0 +1,141 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+const { authentication, cloudPublicId, sign, validReceipt, reserveUpload, saveHaircut, reserveGeneration, weekStart } = require('./security');
+
+test('upload receipt cannot be forged or reused for another asset', () => {
+  const signature = sign({ public_id: 'owned', version: 123 }, 'test-secret');
+  assert.equal(validReceipt('owned', 123, signature, 'test-secret'), true);
+  assert.equal(validReceipt('other', 123, signature, 'test-secret'), false);
+  assert.equal(validReceipt('owned', 123, 'a'.repeat(40), 'test-secret'), false);
+});
+test('Cloudinary URLs reject spoofed hosts, other clouds and local URLs', () => {
+  for (const url of ['http://127.0.0.1/a', 'https://res.cloudinary.com.evil.test/cloud/image/upload/a.jpg', 'https://res.cloudinary.com/other/image/upload/a.jpg', 'https://res.cloudinary.com@evil.test/cloud/image/upload/a.jpg']) assert.throws(() => cloudPublicId(url, 'cloud'));
+  assert.equal(cloudPublicId('https://res.cloudinary.com/cloud/image/upload/f_auto,q_auto/v123/folder/photo.jpg', 'cloud'), 'folder/photo');
+});
+test('weekly boundaries use Monday at 00:00 El Salvador', () => {
+  assert.equal(new Date(weekStart(Date.parse('2026-10-26T05:59:59Z'))).toISOString(), '2026-10-19T06:00:00.000Z');
+  assert.equal(new Date(weekStart(Date.parse('2026-10-26T06:00:00Z'))).toISOString(), '2026-10-26T06:00:00.000Z');
+});
+test('authentication rejects anonymous, revoked, disabled and missing App Check', async () => {
+  const run = async (headers, overrides = {}) => {
+    let verified = false;
+    const middleware = authentication({ auth: { verifyIdToken: async () => ({ uid: 'client' }) }, db: { doc: () => ({ get: async () => ({ exists: true, data: () => ({ status: 'ACTIVE' }) }) }) }, appCheck: { verifyToken: async () => { verified = true; } }, ...overrides });
+    let error;
+    await middleware({ headers }, {}, e => { error = e; });
+    return { error, verified };
+  };
+  assert.equal((await run({})).error.status, 401);
+  assert.equal((await run({ authorization: 'Bearer test' }, { auth: { verifyIdToken: async () => { throw Error('revoked'); } } })).error.status, 401);
+  assert.equal((await run({ authorization: 'Bearer test' }, { db: { doc: () => ({ get: async () => ({ exists: true, data: () => ({ status: 'DISABLED' }) }) }) } })).error.status, 403);
+  assert.equal((await run({ authorization: 'Bearer test' }, { requireAppCheck: true })).error.status, 401);
+  assert.equal((await run({ authorization: 'Bearer test', 'x-firebase-appcheck': 'attestation' }, { requireAppCheck: true })).verified, true);
+});
+
+test('real Firestore transactions enforce quotas, receipts and 200 concurrent HTTP requests', { skip: !process.env.FIRESTORE_EMULATOR_HOST, timeout: 300000 }, async t => {
+  // Refuse to use these tests with any production project or credentials.
+  assert.equal(process.env.GCLOUD_PROJECT, 'demo-guerrero-audit');
+  const { initializeApp, deleteApp } = require('firebase-admin/app');
+  const { getFirestore, Timestamp } = require('firebase-admin/firestore');
+  const adminApp = initializeApp({ projectId: 'demo-guerrero-audit' }, 'security-tests');
+  const db = getFirestore(adminApp);
+  const prefix = `test-${crypto.randomUUID()}`;
+  const uid = `${prefix}-photos`;
+  await t.test('five concurrent reservations accept four, without lost counts', async () => {
+    const attempts = await Promise.allSettled(Array.from({ length: 5 }, (_, i) => reserveUpload(db, uid, 'haircut', 'cloud', `photo-${i}`)));
+    assert.equal(attempts.filter(r => r.status === 'fulfilled').length, 4);
+    assert.equal(attempts.find(r => r.status === 'rejected').reason.status, 429);
+    const session = attempts.find(r => r.status === 'fulfilled').value;
+    const uploadId = session.publicId.split('/').at(-1);
+    const body = { uploadId, publicId: session.publicId, version: 123, signature: sign({ public_id: session.publicId, version: 123 }, 'test-secret') };
+    const first = await saveHaircut(db, uid, body, 'cloud', 'test-secret');
+    assert.equal((await saveHaircut(db, uid, body, 'cloud', 'test-secret')).id, first.id);
+    await assert.rejects(saveHaircut(db, 'another-user', body, 'cloud', 'test-secret'), { status: 403 });
+  });
+  await t.test('legacy photos count toward the first weekly quota', async () => {
+    const legacyUid = `${prefix}-legacy`;
+    const batch = db.batch();
+    for (let i = 0; i < 3; i++) batch.set(db.doc(`users/${legacyUid}/haircuts/legacy-${i}`), { createdAt: Timestamp.now() });
+    await batch.commit();
+    await reserveUpload(db, legacyUid, 'haircut', 'cloud', 'fourth');
+    await assert.rejects(reserveUpload(db, legacyUid, 'haircut', 'cloud', 'fifth'), { status: 429 });
+  });
+  await t.test('AI daily limit and idempotency persist across requests', async () => {
+    const user = `${prefix}-ai-limit`;
+    const first = await reserveGeneration(db, user, 'same-request', 'fingerprint', 1);
+    await first.ref.update({ status: 'DONE', result: { success: true } });
+    assert.equal((await reserveGeneration(db, user, 'same-request', 'fingerprint', 1)).cached.success, true);
+    await assert.rejects(reserveGeneration(db, user, 'same-request', 'different', 1), { status: 409 });
+    await assert.rejects(reserveGeneration(db, user, 'next', 'fingerprint', 1), { status: 429 });
+  });
+  await t.test('legacy URL cannot authorize deletion of another user asset', async () => {
+    const { createApp } = require('./app');
+    const user = `${prefix}-legacy-delete`;
+    await db.doc(`users/${user}/haircuts/legacy`).set({ imageUrl: 'https://res.cloudinary.com/cloud/image/upload/v123/guerrero/users/another/haircut/private.jpg' });
+    let destroyCalls = 0;
+    const app = createApp({ db, env: { CLOUDINARY_CLOUD_NAME: 'cloud', CLOUDINARY_API_SECRET: 'test-secret', CLOUDINARY_API_KEY: 'test-key', CLOUDINARY_UPLOAD_PRESET: 'signed' },
+      authenticate: (req, res, next) => { req.user = { uid: user }; next(); },
+      fetch: async () => { destroyCalls++; throw Error('Must not destroy an unverified asset'); } });
+    const server = app.listen(0, '127.0.0.1');
+    await new Promise(r => server.once('listening', r));
+    try {
+      const response = await fetch(`http://127.0.0.1:${server.address().port}/api/haircuts/delete`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ haircutId: 'legacy' }) });
+      assert.equal(response.status, 200);
+      assert.equal((await response.json()).assetDeleted, false);
+      assert.equal(destroyCalls, 0);
+      assert.equal((await db.doc(`users/${user}/haircuts/legacy`).get()).exists, false);
+    } finally { server.closeAllConnections(); await new Promise(r => server.close(r)); }
+  });
+  await t.test('verified photo deletion signs on server and removes photo plus wall record', async () => {
+    const { createApp } = require('./app');
+    const user = `${prefix}-verified-delete`;
+    const publicId = `guerrero/users/${user}/haircut/owned`;
+    const photo = db.doc(`users/${user}/haircuts/owned`);
+    const wall = db.doc(`wall_posts/${user}_owned`);
+    await photo.set({ publicId, imageUrl: `https://res.cloudinary.com/cloud/image/upload/v123/${publicId}.jpg` });
+    await wall.set({ userId: user });
+    let destroyCalls = 0;
+    const app = createApp({ db, env: { CLOUDINARY_CLOUD_NAME: 'cloud', CLOUDINARY_API_SECRET: 'test-secret', CLOUDINARY_API_KEY: 'test-key', CLOUDINARY_UPLOAD_PRESET: 'signed' },
+      authenticate: (req, res, next) => { req.user = { uid: user }; next(); },
+      fetch: async (url, options) => {
+        destroyCalls++;
+        assert.equal(url, 'https://api.cloudinary.com/v1_1/cloud/image/destroy');
+        assert.equal(options.body.get('public_id'), publicId);
+        assert.equal(options.body.get('signature'), sign({ public_id: publicId, timestamp: options.body.get('timestamp'), invalidate: true }, 'test-secret'));
+        return { ok: true, json: async () => ({ result: 'ok' }) };
+      } });
+    const server = app.listen(0, '127.0.0.1');
+    await new Promise(r => server.once('listening', r));
+    try {
+      const response = await fetch(`http://127.0.0.1:${server.address().port}/api/haircuts/delete`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ haircutId: 'owned' }) });
+      assert.equal(response.status, 200);
+      assert.equal((await response.json()).assetDeleted, true);
+      assert.equal(destroyCalls, 1);
+      assert.equal((await photo.get()).exists, false);
+      assert.equal((await wall.get()).exists, false);
+    } finally { server.closeAllConnections(); await new Promise(r => server.close(r)); }
+  });
+  await t.test('200 requests bound provider concurrency and safely reject overload', async () => {
+    const { createApp } = require('./app');
+    const batch = db.batch();
+    for (let i = 0; i < 200; i++) batch.set(db.doc(`users/${prefix}-${i}/mediaUploads/upload`), { publicId: `guerrero/users/${prefix}-${i}/tryon/upload` });
+    await batch.commit();
+    let active = 0, peak = 0, calls = 0;
+    const app = createApp({ db, env: { CLOUDINARY_CLOUD_NAME: 'cloud', CLOUDINARY_API_SECRET: 'test-secret', CLOUDINARY_API_KEY: 'test-key', CLOUDINARY_UPLOAD_PRESET: 'signed', FAL_KEY: 'fake', MAX_ACTIVE_GENERATIONS: '4' },
+      authenticate: (req, res, next) => { req.user = { uid: req.headers['test-user'] }; next(); },
+      ai: { config() {}, async subscribe() { active++; calls++; peak = Math.max(peak, active); await new Promise(r => setTimeout(r, 150)); active--; return { data: { images: [{ url: 'https://example.invalid/result.jpg' }] } }; } }, resolveMask: async () => null });
+    const server = app.listen(0, '127.0.0.1');
+    await new Promise(resolve => server.once('listening', resolve));
+    try {
+      const base = `http://127.0.0.1:${server.address().port}`;
+      const responses = await Promise.all(Array.from({ length: 200 }, (_, i) => fetch(`${base}/api/generar-corte`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'Test-User': `${prefix}-${i}`, 'Idempotency-Key': 'generation' }, body: JSON.stringify({ imageUrl: `https://res.cloudinary.com/cloud/image/upload/v123/guerrero/users/${prefix}-${i}/tryon/upload.jpg`, corteId: 'textured_crop' }) })));
+      assert.ok(peak <= 4 && peak > 0);
+      assert.ok(calls < 200);
+      assert.ok(responses.every(r => [200, 429].includes(r.status)));
+      assert.ok(responses.some(r => r.status === 429));
+      for (const r of responses) await r.text();
+    } finally { server.closeAllConnections(); await new Promise(r => server.close(r)); }
+  });
+  await db.terminate();
+  await deleteApp(adminApp);
+});

@@ -2,6 +2,7 @@ const zlib = require('zlib');
 const { fal } = require('@fal-ai/client');
 
 let cachedDefaultMaskUrl = null;
+let pendingDefaultMask = null;
 
 /**
  * Genera un buffer PNG binario válido (512x512, escala de grises)
@@ -72,17 +73,16 @@ async function resolveMaskUrl(providedMaskUrl) {
   if (cachedDefaultMaskUrl) {
     return cachedDefaultMaskUrl;
   }
-
-  try {
+  if (pendingDefaultMask) return pendingDefaultMask;
+  pendingDefaultMask = (async () => { try {
     const maskBuffer = createHairMaskPngBuffer(512, 512);
     const maskBlob = new Blob([maskBuffer], { type: 'image/png' });
     cachedDefaultMaskUrl = await fal.storage.upload(maskBlob);
-    console.log('[MaskHelper] Máscara capilar por defecto subida a Fal Storage:', cachedDefaultMaskUrl);
     return cachedDefaultMaskUrl;
   } catch (err) {
-    console.warn('[MaskHelper] Advertencia: No se pudo subir la máscara automática a Fal Storage:', err.message);
     return null;
-  }
+  } finally { pendingDefaultMask = null; } })();
+  return pendingDefaultMask;
 }
 
 module.exports = {
