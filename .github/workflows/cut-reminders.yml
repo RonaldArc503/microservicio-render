@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   reminders:
-    if: vars.HAIRCUT_REMINDERS_ENABLED == 'true'
+    if: github.event_name == 'workflow_dispatch' || vars.HAIRCUT_REMINDERS_ENABLED == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -25,8 +25,13 @@ jobs:
         with:
           node-version: '22'
       - run: npm ci --ignore-scripts --no-audit --no-fund
-      - name: Enviar recordatorios vigentes
-        run: npm run reminders
+      - name: Ejecutar recordatorios de corte
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
+            npm run reminders -- --check
+          else
+            npm run reminders
+          fi
         env:
           FIREBASE_PROJECT_ID: guerreroba
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}

@@ -7,6 +7,7 @@ El módulo `reminders.js` emite una broma en los días calendario 6, 7, 8 y 11 d
 - Workflow: `.github/workflows/cut-reminders.yml`, ejecutor estándar `ubuntu-latest`. El repositorio es público, por lo que ese ejecutor no genera cargo de GitHub Actions.
 - Horario diario: `0 16 * * *`, 10:00 El Salvador. GitHub puede retrasar una ejecución; no se promete puntualidad exacta.
 - La programación solo opera desde la rama predeterminada. El workflow está desactivado hasta establecer la variable de repositorio `HAIRCUT_REMINDERS_ENABLED=true` y configurar el secreto `FIREBASE_SERVICE_ACCOUNT` con una credencial Firebase Admin autorizada para Firestore y FCM. No incluir la credencial en el código.
+- La ejecución manual en GitHub Actions comprueba lectura de Firestore y valida FCM sin entregar avisos ni escribir reclamaciones. Solo el evento programado envía recordatorios y requiere la variable de activación.
 - No se crea un cron de pago en Render. Render conserva el web service para preferencias y validación de avisos.
 - FCM HTTP v1 debe estar habilitado en el mismo proyecto de la app. Las operaciones normales de Firestore conservan sus cuotas de uso.
 
