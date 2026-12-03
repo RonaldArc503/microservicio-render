@@ -2,13 +2,13 @@
 
 El módulo `reminders.js` emite una broma en los días calendario 6, 7, 8 y 11 desde el último corte confirmado de lealtad. America/El_Salvador; el corte es día 0. Termina después del día 11 y reinicia con otro corte/canje. La pausa se conserva entre cortes. Servicios con `countsAsHaircut=false` y visitas corregidas se excluyen.
 
-## Render Cron Job
+## Programación sin un servicio de pago de Render
 
-- Build: `npm ci`
-- Comando: `npm run reminders`
-- Schedule: `0 16 * * *` (10:00 El Salvador; cron usa UTC).
-- Variables: `FIREBASE_PROJECT_ID` y `FIREBASE_SERVICE_ACCOUNT` o `GOOGLE_APPLICATION_CREDENTIALS`. Cuenta de servicio con lectura/escritura Firestore y permiso de envío Firebase Cloud Messaging.
-- FCM HTTP v1 habilitado en el mismo proyecto de la app. No se crean servicios o cargos automáticamente.
+- Workflow: `.github/workflows/cut-reminders.yml`, ejecutor estándar `ubuntu-latest`. El repositorio es público, por lo que ese ejecutor no genera cargo de GitHub Actions.
+- Horario diario: `0 16 * * *`, 10:00 El Salvador. GitHub puede retrasar una ejecución; no se promete puntualidad exacta.
+- La programación solo opera desde la rama predeterminada. El workflow está desactivado hasta establecer la variable de repositorio `HAIRCUT_REMINDERS_ENABLED=true` y configurar el secreto `FIREBASE_SERVICE_ACCOUNT` con una credencial Firebase Admin autorizada para Firestore y FCM. No incluir la credencial en el código.
+- No se crea un cron de pago en Render. Render conserva el web service para preferencias y validación de avisos.
+- FCM HTTP v1 debe estar habilitado en el mismo proyecto de la app. Las operaciones normales de Firestore conservan sus cuotas de uso.
 
 ## Integración
 
