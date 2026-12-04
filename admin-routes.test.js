@@ -90,9 +90,8 @@ test('publishes an optimized image to the new catalog and hides it without touch
   const send = async (url, request) => {
     uploads++;
     assert.equal(url, 'https://api.cloudinary.com/v1_1/x5mkmw7u/image/upload');
-    assert.equal(request.body.get('format'), 'webp');
     assert.equal(request.body.get('asset_folder'), 'guerrero/galeria/hombre');
-    assert.equal(request.body.get('transformation'), 'c_limit,w_1600,h_1600');
+    assert.equal(request.body.get('transformation'), 'c_limit,w_1600,h_1600/f_webp');
     assert.equal(request.body.get('file').type, 'image/png');
     return Response.json({ public_id: request.body.get('public_id'), version: 123, format: 'webp', asset_folder: 'guerrero/galeria/hombre' });
   };

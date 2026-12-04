@@ -42,9 +42,10 @@ async function uploadPhoto(env, send, id, category, bytes, mime) {
   }
   const folder = 'guerrero/galeria/' + category;
   const publicId = folder + '/' + id;
+  const resize = 'c_limit,w_1600,h_1600';
   const params = {
     public_id: publicId, asset_folder: folder, timestamp: Math.floor(Date.now() / 1000), overwrite: false,
-    upload_preset: env.CLOUDINARY_UPLOAD_PRESET, transformation: 'c_limit,w_1600,h_1600', format: 'webp'
+    upload_preset: env.CLOUDINARY_UPLOAD_PRESET, transformation: resize + '/f_webp'
   };
   const body = new FormData();
   for (const [name, value] of Object.entries(params)) body.append(name, String(value));
@@ -54,7 +55,7 @@ async function uploadPhoto(env, send, id, category, bytes, mime) {
   const base = 'https://api.cloudinary.com/v1_1/' + cloudName;
   const response = await send(base + '/image/upload', { method: 'POST', body, signal: AbortSignal.timeout(25000) });
   let image = await response.json().catch(() => ({}));
-  if (!response.ok && (response.status === 409 || /already exists/i.test(image.error?.message || ''))) {
+  if (image.existing === true || (!response.ok && (response.status === 409 || /already exists/i.test(image.error?.message || '')))) {
     // A previous attempt may have finished after the browser lost the response.
     const credentials = Buffer.from(env.CLOUDINARY_API_KEY + ':' + env.CLOUDINARY_API_SECRET).toString('base64');
     const existing = await send(base + '/resources/image/upload/' + encodeURIComponent(publicId), {
@@ -62,10 +63,11 @@ async function uploadPhoto(env, send, id, category, bytes, mime) {
     });
     image = existing.ok ? await existing.json() : {};
   }
-  if (image.public_id !== publicId || image.asset_folder !== folder || !Number.isSafeInteger(image.version) || image.version < 1 || image.format !== 'webp') {
+  if (image.public_id !== publicId || image.asset_folder !== folder || !Number.isSafeInteger(image.version) || image.version < 1 || !['webp', 'jpg', 'jpeg', 'png'].includes(image.format)) {
     throw httpError(502, 'Cloudinary no confirmó la foto optimizada.');
   }
-  return 'https://res.cloudinary.com/' + cloudName + '/image/upload/v' + image.version + '/' + publicId + '.webp';
+  const delivery = image.format === 'webp' ? '' : resize + ',f_webp/';
+  return 'https://res.cloudinary.com/' + cloudName + '/image/upload/' + delivery + 'v' + image.version + '/' + publicId + '.webp';
 }
 
 function installGalleryAdmin(app, { db, route, env, send }) {
