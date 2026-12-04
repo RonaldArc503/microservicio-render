@@ -3,18 +3,18 @@ const assert = require('node:assert/strict');
 const { createApp } = require('./app');
 const { authentication } = require('./security');
 
-async function server(t, db) {
+async function server(t, db, options = {}) {
   const authorize = authentication({
     auth: { verifyIdToken: async token => ({ uid: token, email: token + '@example.invalid' }) },
     db: { doc: path => ({ get: async () => ({
       exists: true, data: () => ({ role: path.split('/').at(-1), status: path.endsWith('/disabled') ? 'DISABLED' : 'ACTIVE' })
     }) }) }
   });
-  const app = createApp({ db, authenticate: authorize });
+  const app = createApp({ db, authenticate: authorize, ...options });
   const http = app.listen(0, '127.0.0.1');
   t.after(() => http.close());
   await new Promise(resolve => http.once('listening', resolve));
-  return async (path, body, actor = 'admin') => {
+  const post = async (path, body, actor = 'admin') => {
     const headers = { 'Content-Type': 'application/json' };
     if (actor) headers.Authorization = 'Bearer ' + actor;
     const response = await fetch(`http://127.0.0.1:${http.address().port}/api/admin/${path}`, {
@@ -22,6 +22,8 @@ async function server(t, db) {
     });
     return { status: response.status, body: await response.json() };
   };
+  post.origin = 'http://127.0.0.1:' + http.address().port;
+  return post;
 }
 
 test('legacy gallery mutation routes are disabled for administrators', async t => {
@@ -71,4 +73,46 @@ test('admin movements and moderation operate on the local Firestore emulator', {
   assert.equal(audited.docs[0].get('details.reason'), 'Fuera de tema');
   assert.deepEqual((await post('reminders/status', { clientId: uid })).body,
     { configured: true, active: true, updatedAt: moment.toMillis() });
+});
+
+test('publishes an optimized image to the new catalog and hides it without touching legacy routes', {
+  skip: !process.env.FIRESTORE_EMULATOR_HOST
+}, async t => {
+  assert.equal(process.env.GCLOUD_PROJECT, 'demo-guerrero-audit');
+  const { initializeApp, deleteApp } = require('firebase-admin/app');
+  const { getFirestore } = require('firebase-admin/firestore');
+  const app = initializeApp({ projectId: process.env.GCLOUD_PROJECT }, 'gallery-panel-test');
+  const db = getFirestore(app);
+  t.after(() => deleteApp(app));
+  const env = { CLOUDINARY_CLOUD_NAME: 'x5mkmw7u', CLOUDINARY_API_KEY: 'test',
+    CLOUDINARY_API_SECRET: 'test', CLOUDINARY_UPLOAD_PRESET: 'test' };
+  let uploads = 0;
+  const send = async (url, request) => {
+    uploads++;
+    assert.equal(url, 'https://api.cloudinary.com/v1_1/x5mkmw7u/image/upload');
+    assert.equal(request.body.get('format'), 'webp');
+    assert.equal(request.body.get('asset_folder'), 'guerrero/galeria/hombre');
+    assert.equal(request.body.get('transformation'), 'c_limit,w_1600,h_1600');
+    assert.equal(request.body.get('file').type, 'image/png');
+    return Response.json({ public_id: request.body.get('public_id'), version: 123, format: 'webp', asset_folder: 'guerrero/galeria/hombre' });
+  };
+  const post = await server(t, db, { env, fetch: send });
+  const image = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aOhQAAAAASUVORK5CYII=', 'base64');
+  const key = crypto.randomUUID();
+  const upload = (actor, title = 'Corte nuevo', body = image) => fetch(post.origin + '/api/admin/catalog/photos?category=hombre&title=' + encodeURIComponent(title), {
+    method: 'POST', body, headers: { Authorization: 'Bearer ' + actor, 'Content-Type': 'image/png', 'Idempotency-Key': key }
+  });
+  assert.equal((await upload('client')).status, 403);
+  assert.equal((await upload('admin', 'Corte nuevo', Buffer.from('fake png'))).status, 415);
+  const response = await upload('admin');
+  assert.equal(response.status, 200, await response.clone().text());
+  const photo = await response.json();
+  assert.match(photo.imageUrl, /x5mkmw7u\/image\/upload\/v123\/guerrero\/galeria\/hombre\/.+\.webp$/);
+  assert.equal((await (await upload('admin')).json()).id, photo.id);
+  assert.equal((await upload('admin', 'Otro título')).status, 409);
+  assert.equal(uploads, 1);
+  const catalog = async () => (await (await fetch(post.origin + '/api/gallery')).json()).rows;
+  assert.equal((await catalog()).find(row => row.id === photo.id).title, 'Corte nuevo');
+  assert.equal((await post('catalog/photos/retire', { id: photo.id })).status, 200);
+  assert.ok(!(await catalog()).some(row => row.id === photo.id));
 });

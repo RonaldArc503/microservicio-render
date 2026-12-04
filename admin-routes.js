@@ -1,7 +1,8 @@
 const { FieldValue, FieldPath, Timestamp } = require('firebase-admin/firestore');
 const { documentId, httpError } = require('./security');
+const { installGalleryAdmin } = require('./gallery-catalog');
 
-function installAdminRoutes(app, { db, authenticate, route }) {
+function installAdminRoutes(app, { db, authenticate, route, env, send }) {
   app.use('/api/admin', authenticate, (req, res, next) => {
     if (req.user.role === 'admin') return next();
     next(httpError(403, 'Solo los administradores pueden realizar esta operación.'));
@@ -9,6 +10,7 @@ function installAdminRoutes(app, { db, authenticate, route }) {
   app.post(['/api/admin/gallery/sign', '/api/admin/gallery/save', '/api/admin/gallery/retire'], (_, res) => {
     res.status(410).json({ error: 'La galería existente está en modo de solo lectura.' });
   });
+  installGalleryAdmin(app, { db, route, env, send });
   const movementTypes = new Set(['EARN', 'REWARD_UNLOCKED', 'REWARD_REDEEMED', 'ADMIN_ADJUSTMENT']);
   const millis = date => date?.toMillis?.() ?? null;
   function cursorQuery(query, cursor, prefix) {

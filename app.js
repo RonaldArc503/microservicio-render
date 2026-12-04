@@ -5,6 +5,7 @@ const { fal } = require('@fal-ai/client');
 const { initializeApp, getApps, cert, applicationDefault } = require('firebase-admin/app');
 const { getFirestore } = require('firebase-admin/firestore');
 const { installAdminRoutes } = require('./admin-routes');
+const { installPublicGallery } = require('./gallery-catalog');
 const { getAuth } = require('firebase-admin/auth');
 const { getAppCheck } = require('firebase-admin/app-check');
 const { HAIRCUTS, ALIASES, getHaircutPrompt, getHaircutsList } = require('./haircuts');
@@ -38,7 +39,8 @@ function createApp(deps = {}) {
   app.get('/health', (req, res) => res.json({ status: 'ok', haircutsPerWeek: HAIRCUTS_PER_WEEK }));
   app.get('/api/cortes', (req, res) => res.json({ success: true, total: getHaircutsList().length, cortes: getHaircutsList() }));
   const authorize = requireAppCheck => deps.authenticate || authentication({ auth: getAuth(), db, appCheck: getAppCheck(), requireAppCheck });
-  installAdminRoutes(app, { db, authenticate: authorize(false), route });
+  installPublicGallery(app, { db, route });
+  installAdminRoutes(app, { db, authenticate: authorize(false), route, env, send: deps.fetch || fetch });
   app.use('/api', authorize(env.REQUIRE_APP_CHECK === 'true'));
   app.post('/api/reminders/preferences', route(async (req, res) => {
     if (req.body?.action === 'enable' && req.user.role !== 'client') throw httpError(403, 'Los recordatorios de corte están disponibles para clientes.');
