@@ -8,7 +8,7 @@ const { getAuth } = require('firebase-admin/auth');
 const { getAppCheck } = require('firebase-admin/app-check');
 const { HAIRCUTS, ALIASES, getHaircutPrompt, getHaircutsList } = require('./haircuts');
 const { resolveMaskUrl } = require('./maskHelper');
-const { authentication, documentId, httpError, sign, cloudPublicId, reserveUpload, saveHaircut, reserveGeneration } = require('./security');
+const { HAIRCUTS_PER_WEEK, authentication, documentId, httpError, sign, cloudPublicId, reserveUpload, saveHaircut, reserveGeneration } = require('./security');
 const { updatePreferences, validateReminder } = require('./reminders');
 
 function createApp(deps = {}) {
@@ -33,7 +33,7 @@ function createApp(deps = {}) {
   const route = fn => (req, res, next) => Promise.resolve(fn(req, res)).catch(next);
   const mediaConfigured = () => { if (!cloudName || !secret || !env.CLOUDINARY_API_KEY || !env.CLOUDINARY_UPLOAD_PRESET) throw httpError(503, 'El servicio de fotografías no está disponible.'); };
   app.get('/', (req, res) => res.json({ service: 'Guerrero Barber Shop', version: '1.1.0', status: 'running' }));
-  app.get('/health', (req, res) => res.json({ status: 'ok' }));
+  app.get('/health', (req, res) => res.json({ status: 'ok', haircutsPerWeek: HAIRCUTS_PER_WEEK }));
   app.get('/api/cortes', (req, res) => res.json({ success: true, total: getHaircutsList().length, cortes: getHaircutsList() }));
   app.use('/api', deps.authenticate || authentication({ auth: getAuth(), db, appCheck: getAppCheck(), requireAppCheck: env.REQUIRE_APP_CHECK === 'true' }));
   app.post('/api/reminders/preferences', route(async (req, res) => {

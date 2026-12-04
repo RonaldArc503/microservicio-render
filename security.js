@@ -1,5 +1,8 @@
 const crypto = require('node:crypto');
 const { FieldValue, Timestamp } = require('firebase-admin/firestore');
+
+const HAIRCUTS_PER_WEEK = 3;
+const HAIRCUT_LIMIT_MESSAGE = 'Alcanzaste el máximo de 3 fotos por semana.';
 function httpError(status, message) { return Object.assign(new Error(message), { status }); }
 function documentId(v) { return typeof v === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(v); }
 // Monday 00:00 in El Salvador, independently of device/server timezone.
@@ -36,27 +39,36 @@ function authentication({ auth, db, appCheck, requireAppCheck = false }) {
     } catch (e) { next(e); }
   };
 }
+function weeklyHaircuts(db, uid, now) {
+  return db.collection(`users/${uid}/haircuts`)
+    .where('createdAt', '>=', Timestamp.fromMillis(weekStart(now)))
+    .where('createdAt', '<', Timestamp.fromMillis(weekStart(now) + 604800000))
+    .limit(HAIRCUTS_PER_WEEK);
+}
+
 async function reserveUpload(db, uid, purpose, cloudName, uploadId) {
   const now = Date.now();
-  const limits = db.doc(`users/${uid}/mediaLimits/${purpose === 'haircut' ? `week-${weekKey(now)}` : `day-${Math.floor((now - 21600000) / 86400000)}`}`);
+  const isHaircut = purpose === 'haircut';
+  const day = Math.floor((now - 21600000) / 86400000);
+  const limits = db.doc(`users/${uid}/mediaLimits/${isHaircut ? `week-${weekKey(now)}` : `day-${day}`}`);
   const session = db.doc(`users/${uid}/mediaUploads/${uploadId}`);
-  const signatureBudget = db.doc(`users/${uid}/mediaLimits/signatures-${Math.floor((now - 21600000) / 86400000)}`);
+  const signatureBudget = db.doc(`users/${uid}/mediaLimits/signatures-${day}`);
   return db.runTransaction(async tx => {
-    const [snapshot, previous, budget] = await Promise.all([tx.get(limits), tx.get(session), tx.get(signatureBudget)]);
+    const [previous, budget, capacity] = await Promise.all([
+      tx.get(session),
+      tx.get(signatureBudget),
+      isHaircut ? tx.get(weeklyHaircuts(db, uid, now)) : tx.get(limits)
+    ]);
     if (previous.exists) {
       if (previous.data().purpose !== purpose || previous.data().expiresAt.toMillis() < now || previous.data().consumed) throw httpError(409, 'Esta subida ya no está disponible.');
       return previous.data();
     }
     if ((budget.data()?.count || 0) >= 24) throw httpError(429, 'Alcanzaste el límite de intentos de subida de hoy.');
-    // Seed the first ledger from real photos, including those created by old APKs.
-    const legacy = !snapshot.exists && purpose === 'haircut' ? await tx.get(db.collection(`users/${uid}/haircuts`).where('createdAt', '>=', Timestamp.fromMillis(weekStart(now))).limit(5)) : null;
-    const data = snapshot.data() || { committed: legacy?.size || 0, reservations: {} };
-    const reservations = Object.fromEntries(Object.entries(data.reservations || {}).filter(([, expires]) => expires > now));
-    if ((data.committed || 0) + Object.keys(reservations).length >= (purpose === 'haircut' ? 4 : 20)) throw httpError(429, purpose === 'haircut' ? 'Alcanzaste el máximo de 4 fotos por semana.' : 'Alcanzaste el límite de subidas de hoy.');
+    if (isHaircut && capacity.size >= HAIRCUTS_PER_WEEK) throw httpError(429, HAIRCUT_LIMIT_MESSAGE);
+    if (!isHaircut && (capacity.data()?.committed || 0) >= 20) throw httpError(429, 'Alcanzaste el límite de subidas de hoy.');
     const expiresAt = Timestamp.fromMillis(now + 10 * 60 * 1000);
     const upload = { purpose, publicId: `guerrero/users/${uid}/${purpose}/${uploadId}`, cloudName, limitsPath: limits.path, expiresAt, consumed: false, createdAt: FieldValue.serverTimestamp() };
-    reservations[uploadId] = expiresAt.toMillis();
-    tx.set(limits, { committed: (data.committed || 0) + (purpose === 'tryon' ? 1 : 0), reservations: purpose === 'haircut' ? reservations : {}, updatedAt: FieldValue.serverTimestamp() });
+    if (!isHaircut) tx.set(limits, { committed: (capacity.data()?.committed || 0) + 1, reservations: {}, updatedAt: FieldValue.serverTimestamp() });
     tx.create(session, upload);
     tx.set(signatureBudget, { count: (budget.data()?.count || 0) + 1, updatedAt: FieldValue.serverTimestamp() });
     return upload;
@@ -71,18 +83,18 @@ async function saveHaircut(db, uid, body, cloudName, secret) {
     const [upload, existing] = await Promise.all([tx.get(session), tx.get(photo)]);
     if (!upload.exists || upload.data().purpose !== 'haircut' || upload.data().publicId !== publicId || upload.data().cloudName !== cloudName) throw httpError(403, 'La fotografía no pertenece a esta cuenta.');
     if (existing.exists) return { id: photo.id, imageUrl: existing.data().imageUrl, createdAt: existing.data().createdAt.toMillis() };
+    const now = Date.now();
     const details = upload.data();
-    if (details.consumed || details.expiresAt.toMillis() < Date.now()) throw httpError(409, 'La autorización de subida expiró. Intenta nuevamente.');
-    const ledgerRef = db.doc(details.limitsPath);
-    const ledger = await tx.get(ledgerRef);
-    const reservations = { ...ledger.data()?.reservations };
-    if (!reservations[uploadId]) throw httpError(409, 'La autorización ya no está disponible.');
-    delete reservations[uploadId];
+    if (details.consumed || details.expiresAt.toMillis() < now) throw httpError(409, 'La autorización de subida expiró. Intenta nuevamente.');
+    // Concurrent saves contend on this document, even when the weekly query finds no photos.
+    const week = db.doc(`users/${uid}/mediaLimits/week-${weekKey(now)}`);
+    const [, photos] = await Promise.all([tx.get(week), tx.get(weeklyHaircuts(db, uid, now))]);
+    if (photos.size >= HAIRCUTS_PER_WEEK) throw httpError(429, HAIRCUT_LIMIT_MESSAGE);
     const imageUrl = `https://res.cloudinary.com/${cloudName}/image/upload/v${version}/${publicId}.jpg`;
-    tx.create(photo, { imageUrl, publicId, createdAt: FieldValue.serverTimestamp() });
+    tx.create(photo, { imageUrl, publicId, createdAt: Timestamp.fromMillis(now) });
     tx.update(session, { consumed: true });
-    tx.update(ledgerRef, { committed: (ledger.data().committed || 0) + 1, reservations, updatedAt: FieldValue.serverTimestamp() });
-    return { id: photo.id, imageUrl, createdAt: Date.now() };
+    tx.set(week, { updatedAt: FieldValue.serverTimestamp() });
+    return { id: photo.id, imageUrl, createdAt: now };
   });
 }
 async function reserveGeneration(db, uid, requestId, fingerprint, dailyLimit = 5) {
@@ -101,4 +113,4 @@ async function reserveGeneration(db, uid, requestId, fingerprint, dailyLimit = 5
     return { ref };
   });
 }
-module.exports = { authentication, documentId, httpError, sign, validReceipt, cloudPublicId, reserveUpload, saveHaircut, reserveGeneration, weekKey, weekStart };
+module.exports = { HAIRCUTS_PER_WEEK, authentication, documentId, httpError, sign, validReceipt, cloudPublicId, reserveUpload, saveHaircut, reserveGeneration, weekKey, weekStart };

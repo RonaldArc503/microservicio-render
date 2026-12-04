@@ -1,7 +1,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
-const { authentication, cloudPublicId, sign, validReceipt, reserveUpload, saveHaircut, reserveGeneration, weekStart } = require('./security');
+const { authentication, cloudPublicId, sign, validReceipt, reserveUpload, saveHaircut, reserveGeneration, weekKey, weekStart } = require('./security');
 
 test('upload receipt cannot be forged or reused for another asset', () => {
   const signature = sign({ public_id: 'owned', version: 123 }, 'test-secret');
@@ -41,24 +41,26 @@ test('real Firestore transactions enforce quotas, receipts and 200 concurrent HT
   const db = getFirestore(adminApp);
   const prefix = `test-${crypto.randomUUID()}`;
   const uid = `${prefix}-photos`;
-  await t.test('five concurrent reservations accept four, without lost counts', async () => {
-    const attempts = await Promise.allSettled(Array.from({ length: 5 }, (_, i) => reserveUpload(db, uid, 'haircut', 'cloud', `photo-${i}`)));
-    assert.equal(attempts.filter(r => r.status === 'fulfilled').length, 4);
-    assert.equal(attempts.find(r => r.status === 'rejected').reason.status, 429);
-    const session = attempts.find(r => r.status === 'fulfilled').value;
-    const uploadId = session.publicId.split('/').at(-1);
-    const body = { uploadId, publicId: session.publicId, version: 123, signature: sign({ public_id: session.publicId, version: 123 }, 'test-secret') };
-    const first = await saveHaircut(db, uid, body, 'cloud', 'test-secret');
-    assert.equal((await saveHaircut(db, uid, body, 'cloud', 'test-secret')).id, first.id);
-    await assert.rejects(saveHaircut(db, 'another-user', body, 'cloud', 'test-secret'), { status: 403 });
+  await t.test('unfinished uploads do not count and five concurrent saves accept only three', async () => {
+    const sessions = await Promise.all(Array.from({ length: 5 }, (_, i) => reserveUpload(db, uid, 'haircut', 'cloud', `photo-${i}`)));
+    const bodies = sessions.map(({ publicId }) => ({
+      uploadId: publicId.split('/').at(-1), publicId, version: 123, signature: sign({ public_id: publicId, version: 123 }, 'test-secret')
+    }));
+    const attempts = await Promise.allSettled(bodies.map(body => saveHaircut(db, uid, body, 'cloud', 'test-secret')));
+    assert.equal(attempts.filter(r => r.status === 'fulfilled').length, 3);
+    for (const attempt of attempts.filter(r => r.status === 'rejected')) assert.equal(attempt.reason.status, 429);
+    assert.equal((await db.collection(`users/${uid}/haircuts`).get()).size, 3);
+    const idx = attempts.findIndex(r => r.status === 'fulfilled');
+    assert.equal((await saveHaircut(db, uid, bodies[idx], 'cloud', 'test-secret')).id, attempts[idx].value.id);
+    await assert.rejects(saveHaircut(db, 'another-user', bodies[idx], 'cloud', 'test-secret'), { status: 403 });
+    await assert.rejects(reserveUpload(db, uid, 'haircut', 'cloud', 'full'), { status: 429 });
   });
   await t.test('legacy photos count toward the first weekly quota', async () => {
     const legacyUid = `${prefix}-legacy`;
     const batch = db.batch();
     for (let i = 0; i < 3; i++) batch.set(db.doc(`users/${legacyUid}/haircuts/legacy-${i}`), { createdAt: Timestamp.now() });
     await batch.commit();
-    await reserveUpload(db, legacyUid, 'haircut', 'cloud', 'fourth');
-    await assert.rejects(reserveUpload(db, legacyUid, 'haircut', 'cloud', 'fifth'), { status: 429 });
+    await assert.rejects(reserveUpload(db, legacyUid, 'haircut', 'cloud', 'fourth'), { status: 429 });
   });
   await t.test('AI daily limit and idempotency persist across requests', async () => {
     const user = `${prefix}-ai-limit`;
@@ -86,14 +88,20 @@ test('real Firestore transactions enforce quotas, receipts and 200 concurrent HT
       assert.equal((await db.doc(`users/${user}/haircuts/legacy`).get()).exists, false);
     } finally { server.closeAllConnections(); await new Promise(r => server.close(r)); }
   });
-  await t.test('verified photo deletion signs on server and removes photo plus wall record', async () => {
+  await t.test('verified deletion removes the photo and restores its slot despite stale counts', async () => {
     const { createApp } = require('./app');
     const user = `${prefix}-verified-delete`;
     const publicId = `guerrero/users/${user}/haircut/owned`;
     const photo = db.doc(`users/${user}/haircuts/owned`);
     const wall = db.doc(`wall_posts/${user}_owned`);
-    await photo.set({ publicId, imageUrl: `https://res.cloudinary.com/cloud/image/upload/v123/${publicId}.jpg` });
+    const current = Timestamp.now();
+    await photo.set({ publicId, imageUrl: `https://res.cloudinary.com/cloud/image/upload/v123/${publicId}.jpg`, createdAt: current });
+    await db.doc(`users/${user}/haircuts/existing-1`).set({ createdAt: current });
+    await db.doc(`users/${user}/haircuts/existing-2`).set({ createdAt: current });
+    await db.doc(`users/${user}/haircuts/last-week`).set({ createdAt: Timestamp.fromMillis(weekStart() - 1) });
+    await db.doc(`users/${user}/mediaLimits/week-${weekKey()}`).set({ committed: 4, reservations: { abandoned: Date.now() + 600000 } });
     await wall.set({ userId: user });
+    await assert.rejects(reserveUpload(db, user, 'haircut', 'cloud', 'replacement'), { status: 429 });
     let destroyCalls = 0;
     const app = createApp({ db, env: { CLOUDINARY_CLOUD_NAME: 'cloud', CLOUDINARY_API_SECRET: 'test-secret', CLOUDINARY_API_KEY: 'test-key', CLOUDINARY_UPLOAD_PRESET: 'signed' },
       authenticate: (req, res, next) => { req.user = { uid: user }; next(); },
@@ -107,12 +115,20 @@ test('real Firestore transactions enforce quotas, receipts and 200 concurrent HT
     const server = app.listen(0, '127.0.0.1');
     await new Promise(r => server.once('listening', r));
     try {
+      const health = await fetch(`http://127.0.0.1:${server.address().port}/health`);
+      assert.equal(health.status, 200);
+      assert.deepEqual(await health.json(), { status: 'ok', haircutsPerWeek: 3 });
       const response = await fetch(`http://127.0.0.1:${server.address().port}/api/haircuts/delete`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ haircutId: 'owned' }) });
       assert.equal(response.status, 200);
       assert.equal((await response.json()).assetDeleted, true);
       assert.equal(destroyCalls, 1);
       assert.equal((await photo.get()).exists, false);
       assert.equal((await wall.get()).exists, false);
+      const session = await reserveUpload(db, user, 'haircut', 'cloud', 'replacement');
+      const receipt = { uploadId: 'replacement', publicId: session.publicId, version: 123, signature: sign({ public_id: session.publicId, version: 123 }, 'test-secret') };
+      assert.equal((await saveHaircut(db, user, receipt, 'cloud', 'test-secret')).id, 'replacement');
+      await assert.rejects(reserveUpload(db, user, 'haircut', 'cloud', 'over-limit'), { status: 429 });
+      assert.equal((await db.doc(`users/${user}/haircuts/last-week`).get()).exists, true);
     } finally { server.closeAllConnections(); await new Promise(r => server.close(r)); }
   });
   await t.test('200 requests bound provider concurrency and safely reject overload', async () => {
