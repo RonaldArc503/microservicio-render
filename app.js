@@ -2,8 +2,10 @@ const crypto = require('node:crypto');
 const express = require('express');
 const cors = require('cors');
 const { fal } = require('@fal-ai/client');
-const { initializeApp, getApps, cert, applicationDefault } = require('firebase-admin/app');
+const { initializeApp, getApp, getApps, cert, applicationDefault } = require('firebase-admin/app');
 const { getFirestore } = require('firebase-admin/firestore');
+const { getDatabase } = require('firebase-admin/database');
+const { installAdminRoutes } = require('./admin-routes');
 const { getAuth } = require('firebase-admin/auth');
 const { getAppCheck } = require('firebase-admin/app-check');
 const { HAIRCUTS, ALIASES, getHaircutPrompt, getHaircutsList } = require('./haircuts');
@@ -26,8 +28,9 @@ function createApp(deps = {}) {
   const secret = env.CLOUDINARY_API_SECRET;
   const maxActive = Math.max(1, Math.min(20, Number(env.MAX_ACTIVE_GENERATIONS) || 4));
   let active = 0;
+  const origins = new Set(['https://guerreroba-admin.web.app', 'https://guerreroba-admin.firebaseapp.com', ...(env.ALLOWED_ORIGINS || '').split(',').map(value => value.trim())]);
   app.disable('x-powered-by');
-  app.use(cors({ origin: (origin, cb) => cb(null, !origin || (env.ALLOWED_ORIGINS || '').split(',').includes(origin)), methods: ['GET', 'POST', 'OPTIONS'], allowedHeaders: ['Content-Type', 'Authorization', 'X-Firebase-AppCheck', 'Idempotency-Key'] }));
+  app.use(cors({ origin: (origin, cb) => cb(null, !origin || origins.has(origin)), methods: ['GET', 'POST', 'OPTIONS'], allowedHeaders: ['Content-Type', 'Authorization', 'X-Firebase-AppCheck', 'Idempotency-Key'] }));
   app.use(express.json({ limit: '16kb' }));
   app.use((req, res, next) => { res.set('Cache-Control', 'no-store'); next(); });
   const route = fn => (req, res, next) => Promise.resolve(fn(req, res)).catch(next);
@@ -35,7 +38,20 @@ function createApp(deps = {}) {
   app.get('/', (req, res) => res.json({ service: 'Guerrero Barber Shop', version: '1.1.0', status: 'running' }));
   app.get('/health', (req, res) => res.json({ status: 'ok', haircutsPerWeek: HAIRCUTS_PER_WEEK }));
   app.get('/api/cortes', (req, res) => res.json({ success: true, total: getHaircutsList().length, cortes: getHaircutsList() }));
-  app.use('/api', deps.authenticate || authentication({ auth: getAuth(), db, appCheck: getAppCheck(), requireAppCheck: env.REQUIRE_APP_CHECK === 'true' }));
+  const authorize = requireAppCheck => deps.authenticate || authentication({ auth: getAuth(), db, appCheck: getAppCheck(), requireAppCheck });
+  let galleryDb;
+  const getGallery = () => {
+    if (deps.gallery) return deps.gallery;
+    if (!env.GALLERY_DATABASE_URL) throw httpError(503, 'La galería del catálogo aún no está configurada.');
+    galleryDb ??= getDatabase(initializeApp({
+      projectId: 'forgedream',
+      credential: getApp().options.credential,
+      databaseURL: env.GALLERY_DATABASE_URL
+    }, 'public-gallery'));
+    return galleryDb;
+  };
+  installAdminRoutes(app, { db, getGallery, env, authenticate: authorize(false), route });
+  app.use('/api', authorize(env.REQUIRE_APP_CHECK === 'true'));
   app.post('/api/reminders/preferences', route(async (req, res) => {
     if (req.body?.action === 'enable' && req.user.role !== 'client') throw httpError(403, 'Los recordatorios de corte están disponibles para clientes.');
     res.json(await updatePreferences(db, req.user.uid, req.body));
