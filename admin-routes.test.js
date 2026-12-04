@@ -1,19 +1,16 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { createApp } = require('./app');
-const { sign, authentication } = require('./security');
+const { authentication } = require('./security');
 
-const env = { CLOUDINARY_CLOUD_NAME: 'local-cloud', CLOUDINARY_API_KEY: 'test-key',
-  CLOUDINARY_API_SECRET: 'test-only', CLOUDINARY_GALLERY_UPLOAD_PRESET: 'signed-gallery' };
-
-async function server(t, db, gallery) {
+async function server(t, db) {
   const authorize = authentication({
     auth: { verifyIdToken: async token => ({ uid: token, email: token + '@example.invalid' }) },
     db: { doc: path => ({ get: async () => ({
       exists: true, data: () => ({ role: path.split('/').at(-1), status: path.endsWith('/disabled') ? 'DISABLED' : 'ACTIVE' })
     }) }) }
   });
-  const app = createApp({ db, gallery, authenticate: authorize, env });
+  const app = createApp({ db, authenticate: authorize });
   const http = app.listen(0, '127.0.0.1');
   t.after(() => http.close());
   await new Promise(resolve => http.once('listening', resolve));
@@ -27,44 +24,12 @@ async function server(t, db, gallery) {
   };
 }
 
-test('admin gallery signs a dedicated upload and saves, retries, edits and retires the shared catalog path', async t => {
-  const rows = new Map();
-  const audits = new Map();
-  const gallery = { ref: path => ({ transaction: async update => {
-    const data = update(rows.get(path) ?? null);
-    if (data !== undefined) rows.set(path, data);
-    return { committed: data !== undefined, snapshot: { val: () => rows.get(path) ?? null } };
-  } }) };
-  const db = { doc: path => ({ create: async data => {
-    if (audits.has(path)) throw Object.assign(new Error('already exists'), { code: 6 });
-    audits.set(path, data);
-  } }) };
-  const post = await server(t, db, gallery);
-  const ref = { category: 'mis_cortes', id: '-testPhoto', operationId: 'first' };
-  for (const [role, status] of [['', 401], ['barber', 403], ['client', 403], ['disabled', 403]]) {
-    assert.equal((await post('gallery/sign', ref, role)).status, status);
+test('legacy gallery mutation routes are disabled for administrators', async t => {
+  const post = await server(t, {});
+  for (const action of ['sign', 'save', 'retire']) {
+    assert.equal((await post('gallery/' + action, {})).status, 410);
+    assert.equal((await post('gallery/' + action, {}, 'client')).status, 403);
   }
-  assert.equal((await post('gallery/sign', { ...ref, category: 'el_muro' })).status, 400);
-  const signed = await post('gallery/sign', ref);
-  assert.equal(signed.status, 200);
-  assert.equal(signed.body.params.overwrite, false);
-  const publicId = signed.body.params.public_id;
-  const upload = { publicId, version: 123, signature: sign({ public_id: publicId, version: 123 }, env.CLOUDINARY_API_SECRET) };
-  const save = { ...ref, upload, title: 'Nuevo corte', description: '', active: true, create: true, expectedUpdatedAt: null };
-  assert.equal((await post('gallery/save', { ...save, operationId: 'another' })).status, 400);
-  assert.equal((await post('gallery/save', save)).status, 200);
-  assert.equal((await post('gallery/save', save)).status, 200);
-  assert.equal(audits.size, 1);
-  const path = 'photos/mis_cortes/-testPhoto';
-  assert.match(rows.get(path).imageUrl, /guerrero\/gallery\/mis_cortes/);
-  const edit = { ...save, operationId: 'edit', create: false, title: 'Otro título', upload: null };
-  assert.equal((await post('gallery/save', edit)).status, 409);
-  assert.equal((await post('gallery/save', { ...edit, expectedUpdatedAt: rows.get(path).updatedAt })).status, 200);
-  assert.equal(rows.get(path).imageUrl.endsWith(publicId + '.jpg'), true);
-  const retire = { ...ref, operationId: 'retire', expectedUpdatedAt: rows.get(path).updatedAt };
-  assert.equal((await post('gallery/retire', retire)).status, 200);
-  assert.equal(rows.get(path).active, false);
-  assert.equal(audits.size, 3);
 });
 
 test('admin movements and moderation operate on the local Firestore emulator', {

@@ -2,9 +2,8 @@ const crypto = require('node:crypto');
 const express = require('express');
 const cors = require('cors');
 const { fal } = require('@fal-ai/client');
-const { initializeApp, getApp, getApps, cert, applicationDefault } = require('firebase-admin/app');
+const { initializeApp, getApps, cert, applicationDefault } = require('firebase-admin/app');
 const { getFirestore } = require('firebase-admin/firestore');
-const { getDatabase } = require('firebase-admin/database');
 const { installAdminRoutes } = require('./admin-routes');
 const { getAuth } = require('firebase-admin/auth');
 const { getAppCheck } = require('firebase-admin/app-check');
@@ -39,18 +38,7 @@ function createApp(deps = {}) {
   app.get('/health', (req, res) => res.json({ status: 'ok', haircutsPerWeek: HAIRCUTS_PER_WEEK }));
   app.get('/api/cortes', (req, res) => res.json({ success: true, total: getHaircutsList().length, cortes: getHaircutsList() }));
   const authorize = requireAppCheck => deps.authenticate || authentication({ auth: getAuth(), db, appCheck: getAppCheck(), requireAppCheck });
-  let galleryDb;
-  const getGallery = () => {
-    if (deps.gallery) return deps.gallery;
-    if (!env.GALLERY_DATABASE_URL) throw httpError(503, 'La galería del catálogo aún no está configurada.');
-    galleryDb ??= getDatabase(initializeApp({
-      projectId: 'forgedream',
-      credential: getApp().options.credential,
-      databaseURL: env.GALLERY_DATABASE_URL
-    }, 'public-gallery'));
-    return galleryDb;
-  };
-  installAdminRoutes(app, { db, getGallery, env, authenticate: authorize(false), route });
+  installAdminRoutes(app, { db, authenticate: authorize(false), route });
   app.use('/api', authorize(env.REQUIRE_APP_CHECK === 'true'));
   app.post('/api/reminders/preferences', route(async (req, res) => {
     if (req.body?.action === 'enable' && req.user.role !== 'client') throw httpError(403, 'Los recordatorios de corte están disponibles para clientes.');
