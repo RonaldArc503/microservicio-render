@@ -13,6 +13,7 @@ const defaultPrizes = [
   { short: 'Sin premio', label: 'Sin premio esta vez', chance: 50 }
 ];
 const defaultRoulette = { active: false, prizes: defaultPrizes, revision: null };
+const defaultParticipation = { enabled: true, revision: null };
 const defaultListWheel = { active: false, participants: [], winningSpins: [], draws: [], roundId: null, revision: null };
 const defaultRaffle = { active: false, title: '', prize: '', count: 0, winner: null, revision: null };
 const label = (value, max) => typeof value === 'string' && value.trim().length > 0 && value.trim().length <= max;
@@ -24,6 +25,7 @@ function spinPrize(prizes, number) {
 function installGames(app, { db, authenticate, route, now = () => new Date() }) {
   const roulette = () => db.doc('games/roulette');
   const listWheel = () => db.doc('games/roulette-list');
+  const participation = () => db.doc('games/participation');
   const raffle = month => db.doc('games/raffle-' + month);
   const daySpins = day => roulette().collection('days').doc(day).collection('spins');
   const today = () => dateFormat.format(now());
@@ -56,10 +58,21 @@ function installGames(app, { db, authenticate, route, now = () => new Date() }) 
   const publicList = config => config?.active ? {
     roundId: config.roundId, participants: config.participants, winningSpins: config.winningSpins, draws: config.draws
   } : null;
+  const isParticipationEnabled = snapshot => snapshot.data()?.enabled !== false;
+  const requireParticipation = snapshot => {
+    if (!isParticipationEnabled(snapshot)) throw httpError(423, 'La participación en Games está pausada.');
+  };
+
+  app.get('/api/games/participacion', route(async (_, res) => {
+    res.json({ enabled: isParticipationEnabled(await participation().get()) });
+  }));
 
   app.get('/api/games/ruleta', route(async (_, res) => {
-    const [settings, list] = await Promise.all([roulette().get(), listWheel().get()]);
-    res.json({ ...publicRoulette(settings.data() || defaultRoulette, today()), round: publicList(list.data()) });
+    const [settings, list, access] = await Promise.all([roulette().get(), listWheel().get(), participation().get()]);
+    res.json({
+      ...publicRoulette(settings.data() || defaultRoulette, today()), round: publicList(list.data()),
+      participationEnabled: isParticipationEnabled(access)
+    });
   }));
   app.get('/api/games/ruleta/lista', route(async (_, res) => {
     res.json({ round: publicList((await listWheel().get()).data()) });
@@ -70,7 +83,11 @@ function installGames(app, { db, authenticate, route, now = () => new Date() }) 
     if (typeof month !== 'string' || !monthPattern.test(month) || month > currentMonth) {
       throw httpError(400, 'Selecciona el mes actual o un mes anterior.');
     }
-    res.json(publicRaffle((await raffle(month).get()).data() || defaultRaffle, month, currentMonth));
+    const [drawing, access] = await Promise.all([raffle(month).get(), participation().get()]);
+    res.json({
+      ...publicRaffle(drawing.data() || defaultRaffle, month, currentMonth),
+      participationEnabled: isParticipationEnabled(access)
+    });
   }));
 
   clientPost('ruleta/result', async (req, res) => {
@@ -80,9 +97,12 @@ function installGames(app, { db, authenticate, route, now = () => new Date() }) 
     const day = today();
     const ref = daySpins(day).doc(req.user.uid);
     const result = await db.runTransaction(async tx => {
-      const [settings, previous, list] = await Promise.all([tx.get(roulette()), tx.get(ref), tx.get(listWheel())]);
-      if (list.get('active')) throw httpError(409, 'La ruleta por lista solo puede girarla el administrador.');
+      const [settings, previous, list, access] = await Promise.all([
+        tx.get(roulette()), tx.get(ref), tx.get(listWheel()), tx.get(participation())
+      ]);
       if (previous.exists) return previous.get('result');
+      requireParticipation(access);
+      if (list.get('active')) throw httpError(409, 'La ruleta por lista solo puede girarla el administrador.');
       const config = settings.data() || defaultRoulette;
       if (!config.active) throw httpError(409, 'La ruleta está pausada.');
       if (req.body?.day !== day) throw httpError(409, 'Cambió el día de juego. Actualiza la vista.');
@@ -103,8 +123,9 @@ function installGames(app, { db, authenticate, route, now = () => new Date() }) 
     const ref = raffle(month);
     const entry = ref.collection('entries').doc(req.user.uid);
     const ticket = await db.runTransaction(async tx => {
-      const [settings, previous] = await Promise.all([tx.get(ref), tx.get(entry)]);
+      const [settings, previous, access] = await Promise.all([tx.get(ref), tx.get(entry), tx.get(participation())]);
       if (previous.exists) return previous.get('ticket');
+      requireParticipation(access);
       const config = settings.data() || defaultRaffle;
       if (month !== thisMonth() || !config.active || config.winner) throw httpError(409, 'Las inscripciones están cerradas.');
       guardRevision(req.body, config);
@@ -121,17 +142,33 @@ function installGames(app, { db, authenticate, route, now = () => new Date() }) 
   adminPost('overview', async (req, res) => {
     const month = req.body?.month ? raffleMonth(req) : thisMonth();
     const day = today();
-    const [wheel, drawing, spins, list] = await Promise.all([
-      roulette().get(), raffle(month).get(), daySpins(day).orderBy('createdAt', 'desc').limit(20).get(), listWheel().get()
+    const [wheel, drawing, spins, list, access] = await Promise.all([
+      roulette().get(), raffle(month).get(), daySpins(day).orderBy('createdAt', 'desc').limit(20).get(),
+      listWheel().get(), participation().get()
     ]);
     res.json({
       month, currentMonth: day.slice(0, 7), roulette: wheel.data() || defaultRoulette,
       listWheel: list.data() || defaultListWheel,
+      participation: access.data() || defaultParticipation,
       raffle: drawing.data() || defaultRaffle, day,
       spins: spins.docs.map(doc => ({
         uid: doc.id, clientName: doc.get('clientName') || '', label: doc.get('result.label'), at: doc.get('createdAt').toMillis()
       }))
     });
+  });
+
+  adminPost('participacion', async (req, res) => {
+    const enabled = req.body?.enabled;
+    if (typeof enabled !== 'boolean') throw httpError(400, 'Selecciona un estado de participación válido.');
+    const ref = participation();
+    await db.runTransaction(async tx => {
+      const config = (await tx.get(ref)).data() || defaultParticipation;
+      guardRevision(req.body, config);
+      if (config.enabled === enabled) return;
+      tx.set(ref, { enabled, revision: randomUUID() });
+      audit(tx, req.user, 'GAMES_PARTICIPATION_CHANGED', ref.id, { enabled });
+    });
+    res.json({ enabled });
   });
 
   adminPost('ruleta/lista/publicar', async (req, res) => {

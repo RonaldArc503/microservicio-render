@@ -32,7 +32,7 @@ function createApp(deps = {}) {
   const origins = new Set(['https://guerreroba-admin.web.app', 'https://guerreroba-admin.firebaseapp.com', ...(env.ALLOWED_ORIGINS || '').split(',').map(value => value.trim())]);
   app.disable('x-powered-by');
   // Only these configurations are public. Requests with an ID token use the allowlist below.
-  app.get(['/api/games/ruleta', '/api/games/ruleta/lista', '/api/games/sorteos'], cors());
+  app.get(['/api/games/participacion', '/api/games/ruleta', '/api/games/ruleta/lista', '/api/games/sorteos'], cors());
   app.use(cors({ origin: (origin, cb) => cb(null, !origin || origins.has(origin)), methods: ['GET', 'POST', 'OPTIONS'], allowedHeaders: ['Content-Type', 'Authorization', 'X-Firebase-AppCheck', 'Idempotency-Key'] }));
   app.use(express.json({ limit: '16kb' }));
   app.use((req, res, next) => { res.set('Cache-Control', 'no-store'); next(); });

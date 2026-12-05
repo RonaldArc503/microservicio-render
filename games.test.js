@@ -23,7 +23,7 @@ test('the production app serves public game settings and allows signed requests 
   await new Promise(resolve => http.once('listening', resolve));
   t.after(() => new Promise(resolve => http.close(resolve)));
   const base = `http://127.0.0.1:${http.address().port}/api/games/`;
-  for (const game of ['ruleta', 'ruleta/lista', 'sorteos']) {
+  for (const game of ['participacion', 'ruleta', 'ruleta/lista', 'sorteos']) {
     const response = await fetch(base + game, { headers: { Origin: 'https://other.example.test' } });
     assert.equal(response.status, 200);
     assert.equal(response.headers.get('access-control-allow-origin'), '*');
@@ -59,7 +59,7 @@ test('Games enforces roles, periods, deduplication and an irreversible draw', {
   assert.equal(owner.ok, true);
   for (const [uid, role, status] of [
     ['admin', 'admin', 'ACTIVE'], ['barber', 'barber', 'ACTIVE'], ['a', 'client', 'ACTIVE'],
-    ['b', 'client', 'ACTIVE'], ['disabled', 'client', 'DISABLED']
+    ['b', 'client', 'ACTIVE'], ['c', 'client', 'ACTIVE'], ['disabled', 'client', 'DISABLED']
   ]) await db.doc('users/' + uid).set({ role, status });
 
   const server = `http://127.0.0.1:${http.address().port}/api/`;
@@ -119,6 +119,28 @@ test('Games enforces roles, periods, deduplication and an irreversible draw', {
   assert.notEqual(a.ticket, b.ticket);
   assert.equal((await admin('overview')).raffle.count, 2);
   assert.equal((await client('sorteos/result', { month })).ticket, a.ticket);
+  assert.deepEqual(await publicGame('participacion'), { enabled: true });
+  const inactiveWheel = await publicGame('ruleta');
+  await admin('ruleta/save', { active: true, prizes, revision: inactiveWheel.revision });
+  const activeWheel = await publicGame('ruleta');
+  const pause = { enabled: false, revision: null };
+  await call('admin/games/participacion', 403, 'a', pause);
+  await call('admin/games/participacion', 403, 'barber', pause);
+  await admin('participacion', pause);
+  assert.deepEqual(await publicGame('participacion'), { enabled: false });
+  assert.equal((await publicGame('ruleta')).participationEnabled, false);
+  assert.equal((await publicGame('sorteos')).participationEnabled, false);
+  await client('ruleta/spin', { day: activeWheel.day, revision: activeWheel.revision }, 'c', 423);
+  await client('sorteos/enter', entry, 'c', 423);
+  assert.equal((await client('ruleta/result', {}, 'c')).result, null);
+  assert.equal((await client('sorteos/result', { month }, 'c')).ticket, null);
+  assert.equal((await client('sorteos/result', { month })).ticket, a.ticket);
+  const revision = (await admin('overview')).participation.revision;
+  await admin('participacion', { enabled: true, revision: null }, 409);
+  await admin('participacion', { enabled: true, revision });
+  assert.equal((await publicGame('ruleta')).active, true);
+  assert.equal((await publicGame('sorteos')).active, true);
+  await client('ruleta/spin', { day: activeWheel.day, revision: activeWheel.revision }, 'c');
   await admin('sorteos/save', { ...setup, ...entry, prize: 'Premio cambiado' }, 409);
   await admin('sorteos/draw', entry, 409);
   await admin('sorteos/save', { ...setup, ...entry, active: false });
@@ -154,6 +176,8 @@ test('Games enforces roles, periods, deduplication and an irreversible draw', {
   await client('ruleta/spin', {}, 'a', 409);
   await call('admin/games/ruleta/lista/girar', 401, null, { revision: first.revision });
 
+  await admin('participacion', { enabled: false, revision: (await admin('overview')).participation.revision });
+  assert.deepEqual((await publicGame('ruleta/lista')).round, publicList);
   const roundSpin = revision => admin('ruleta/lista/girar', { revision }).then(response => response.round);
   const next = await roundSpin(first.revision);
   await admin('ruleta/lista/girar', { revision: first.revision }, 409);
