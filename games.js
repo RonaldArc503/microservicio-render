@@ -1,6 +1,6 @@
 const { randomInt, randomUUID } = require('node:crypto');
 const { FieldValue } = require('firebase-admin/firestore');
-const { httpError } = require('./security');
+const { documentId, httpError } = require('./security');
 
 const dateFormat = new Intl.DateTimeFormat('sv-SE', { timeZone: 'America/El_Salvador' });
 const monthPattern = /^20\d{2}-(0[1-9]|1[0-2])$/;
@@ -12,7 +12,8 @@ const defaultPrizes = [
   { short: '15 %', label: '15 % de descuento', chance: 10 },
   { short: 'Sin premio', label: 'Sin premio esta vez', chance: 50 }
 ];
-const defaultRoulette = { active: false, prizes: defaultPrizes, revision: null };
+const dailySpinLimits = [1, 2, 3];
+const defaultRoulette = { active: false, prizes: defaultPrizes, dailyLimit: 1, revision: null };
 const defaultParticipation = { enabled: true, revision: null };
 const defaultListWheel = { active: false, participants: [], winningSpins: [], draws: [], roundId: null, revision: null };
 const defaultRaffle = { active: false, title: '', prize: '', count: 0, winner: null, revision: null };
@@ -20,6 +21,18 @@ const label = (value, max) => typeof value === 'string' && value.trim().length >
 
 function spinPrize(prizes, number) {
   return prizes.findIndex(prize => (number -= prize.chance) < 0);
+}
+
+const dailyLimitFor = config => dailySpinLimits.includes(config.dailyLimit) ? config.dailyLimit : defaultRoulette.dailyLimit;
+
+function spinAttempts(data) {
+  if (Array.isArray(data?.attempts)) return data.attempts;
+  // Older daily records contain the first result directly.
+  return data?.result ? [{ result: data.result, at: data.createdAt?.toMillis?.() ?? null }] : [];
+}
+
+function spinState(day, dailyLimit, attempts, result = attempts.at(-1)?.result ?? null) {
+  return { day, dailyLimit, remaining: Math.max(0, dailyLimit - attempts.length), result, results: attempts.map(spin => spin.result) };
 }
 
 function installGames(app, { db, authenticate, route, now = () => new Date() }) {
@@ -48,7 +61,7 @@ function installGames(app, { db, authenticate, route, now = () => new Date() }) 
     source: 'ADMIN_PANEL', createdAt: FieldValue.serverTimestamp()
   });
   const publicRoulette = (config, day) => ({
-    active: config.active, revision: config.revision, day,
+    active: config.active, revision: config.revision, day, dailyLimit: dailyLimitFor(config),
     prizes: config.prizes.map(({ short, label }) => ({ short, label }))
   });
   const publicRaffle = (config, month, currentMonth) => ({
@@ -91,28 +104,37 @@ function installGames(app, { db, authenticate, route, now = () => new Date() }) 
   }));
 
   clientPost('ruleta/result', async (req, res) => {
-    res.json({ result: (await daySpins(today()).doc(req.user.uid).get()).data()?.result ?? null });
+    const day = today();
+    const [settings, previous] = await Promise.all([roulette().get(), daySpins(day).doc(req.user.uid).get()]);
+    res.json(spinState(day, dailyLimitFor(settings.data() || defaultRoulette), spinAttempts(previous.data())));
   });
   clientPost('ruleta/spin', async (req, res) => {
     const day = today();
+    const requestId = req.body?.requestId;
+    if (requestId !== undefined && !documentId(requestId)) throw httpError(400, 'La solicitud de giro es inválida.');
     const ref = daySpins(day).doc(req.user.uid);
-    const result = await db.runTransaction(async tx => {
+    const state = await db.runTransaction(async tx => {
       const [settings, previous, list, access] = await Promise.all([
         tx.get(roulette()), tx.get(ref), tx.get(listWheel()), tx.get(participation())
       ]);
-      if (previous.exists) return previous.get('result');
+      const config = settings.data() || defaultRoulette;
+      const dailyLimit = dailyLimitFor(config);
+      const attempts = spinAttempts(previous.data());
+      const replay = requestId === undefined ? attempts.at(-1) : attempts.find(spin => spin.requestId === requestId);
+      if (replay) return spinState(day, dailyLimit, attempts, replay.result);
       requireParticipation(access);
       if (list.get('active')) throw httpError(409, 'La ruleta por lista solo puede girarla el administrador.');
-      const config = settings.data() || defaultRoulette;
       if (!config.active) throw httpError(409, 'La ruleta está pausada.');
-      if (req.body?.day !== day) throw httpError(409, 'Cambió el día de juego. Actualiza la vista.');
+      if (req.body?.day !== day || today() !== day) throw httpError(409, 'Cambió el día de juego. Actualiza la vista.');
+      if (attempts.length >= dailyLimit) throw httpError(429, 'Ya usaste todos tus giros de hoy.');
       guardRevision(req.body, config);
       const index = spinPrize(config.prizes, randomInt(100));
-      const record = { index, label: config.prizes[index].label, revision: config.revision };
-      tx.create(ref, { result: record, clientName: req.user.name || '', createdAt: FieldValue.serverTimestamp() });
-      return record;
+      const result = { index, label: config.prizes[index].label, revision: config.revision };
+      const updated = [...attempts, { requestId: requestId ?? null, result, at: now().getTime() }];
+      tx.set(ref, { attempts: updated, result, clientName: req.user.name || '', createdAt: FieldValue.serverTimestamp() });
+      return spinState(day, dailyLimit, updated);
     });
-    res.json({ result });
+    res.json(state);
   });
   clientPost('sorteos/result', async (req, res) => {
     const month = raffleMonth(req);
@@ -146,14 +168,18 @@ function installGames(app, { db, authenticate, route, now = () => new Date() }) 
       roulette().get(), raffle(month).get(), daySpins(day).orderBy('createdAt', 'desc').limit(20).get(),
       listWheel().get(), participation().get()
     ]);
+    const config = wheel.data() || defaultRoulette;
     res.json({
-      month, currentMonth: day.slice(0, 7), roulette: wheel.data() || defaultRoulette,
+      month, currentMonth: day.slice(0, 7), roulette: { ...config, dailyLimit: dailyLimitFor(config) },
       listWheel: list.data() || defaultListWheel,
       participation: access.data() || defaultParticipation,
       raffle: drawing.data() || defaultRaffle, day,
-      spins: spins.docs.map(doc => ({
-        uid: doc.id, clientName: doc.get('clientName') || '', label: doc.get('result.label'), at: doc.get('createdAt').toMillis()
-      }))
+      spins: spins.docs.flatMap(doc => {
+        const data = doc.data();
+        return spinAttempts(data).toReversed().map(({ result, at }) => ({
+          uid: doc.id, clientName: data.clientName || '', label: result.label, at
+        }));
+      }).sort((first, second) => second.at - first.at).slice(0, 20)
     });
   });
 
@@ -237,7 +263,10 @@ function installGames(app, { db, authenticate, route, now = () => new Date() }) 
   });
 
   adminPost('ruleta/save', async (req, res) => {
-    const { active, prizes } = req.body || {};
+    const { active, prizes, dailyLimit } = req.body || {};
+    if (dailyLimit !== undefined && !dailySpinLimits.includes(dailyLimit)) {
+      throw httpError(400, 'Escoge 1, 2 o 3 giros diarios por cliente.');
+    }
     if (typeof active !== 'boolean' || !Array.isArray(prizes) || prizes.length !== defaultPrizes.length ||
       !prizes.every(prize => label(prize?.short, 14) && label(prize.label, 80) &&
         Number.isInteger(prize.chance) && prize.chance >= 0 && prize.chance <= 100) ||
@@ -249,8 +278,9 @@ function installGames(app, { db, authenticate, route, now = () => new Date() }) 
     await db.runTransaction(async tx => {
       const config = (await tx.get(ref)).data() || defaultRoulette;
       guardRevision(req.body, config);
-      tx.set(ref, { active, prizes: values, revision: randomUUID() });
-      audit(tx, req.user, 'GAMES_ROULETTE_SAVED', 'roulette', { active, prizes: values });
+      const limit = dailyLimit ?? dailyLimitFor(config);
+      tx.set(ref, { active, prizes: values, dailyLimit: limit, revision: randomUUID() });
+      audit(tx, req.user, 'GAMES_ROULETTE_SAVED', 'roulette', { active, prizes: values, dailyLimit: limit });
     });
     res.json({ success: true });
   });

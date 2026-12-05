@@ -88,11 +88,14 @@ test('Games enforces roles, periods, deduplication and an irreversible draw', {
   await admin('ruleta/save', { active: false, prizes, revision: null }, 409);
   const wheel = await publicGame('ruleta');
   assert.equal(wheel.active, true);
+  assert.equal(wheel.dailyLimit, 1);
   assert.equal('chance' in wheel.prizes[0], false);
   const spin = () => client('ruleta/spin', { day: wheel.day, revision: wheel.revision });
   const spins = await Promise.all([spin(), spin()]);
   assert.deepEqual(spins[0], spins[1]);
   assert.equal(spins[0].result.index, 1);
+  assert.equal(spins[0].remaining, 0);
+  await client('ruleta/spin', { day: wheel.day, revision: wheel.revision, requestId: 'extra-spin' }, 'a', 429);
   assert.equal((await admin('overview')).spins.length, 1);
   await client('ruleta/result', {}, 'b').then(value => assert.equal(value.result, null));
 
@@ -193,4 +196,57 @@ test('Games enforces roles, periods, deduplication and an irreversible draw', {
   const finished = await roundSpin((await roundSpin(firstWinner.revision)).revision);
   assert.deepEqual(finished.draws.map(draw => draw.rank), [1, 2, 3]);
   assert.equal(new Set(finished.draws.map(draw => draw.index)).size, 3);
+
+  await t.test('daily limits preserve prior spins, handle concurrent clicks and reset at midnight', async () => {
+    await admin('ruleta/lista/cerrar', { revision: finished.revision });
+    await admin('participacion', { enabled: true, revision: (await admin('overview')).participation.revision });
+    clock = new Date('2027-01-02T05:59:59Z');
+    const initial = await publicGame('ruleta');
+    await admin('ruleta/save', { active: true, prizes, revision: initial.revision, dailyLimit: 4 }, 400);
+    await call('admin/games/ruleta/save', 403, 'a', { active: true, prizes, revision: initial.revision, dailyLimit: 3 });
+
+    const legacyResult = { index: 3, label: 'Premio anterior', revision: initial.revision };
+    await db.doc('games/roulette/days/' + initial.day + '/spins/b').set({
+      result: legacyResult, clientName: 'Cliente', createdAt: clock
+    });
+    const legacy = await client('ruleta/result', {}, 'b');
+    assert.equal(legacy.remaining, 0);
+    assert.deepEqual(legacy.results, [legacyResult]);
+
+    await admin('ruleta/save', { active: true, prizes, revision: initial.revision, dailyLimit: 2 });
+    const two = await publicGame('ruleta');
+    assert.equal(two.dailyLimit, 2);
+    assert.equal((await client('ruleta/result', {}, 'b')).remaining, 1);
+    const spinAt = (config, requestId) => ({ day: config.day, revision: config.revision, requestId });
+    const second = await client('ruleta/spin', spinAt(two, 'second'), 'b');
+    assert.equal(second.remaining, 0);
+    assert.deepEqual(second.results, [legacyResult, second.result]);
+    await client('ruleta/spin', spinAt(two, 'extra-spin'), 'b', 429);
+
+    await admin('ruleta/save', { active: true, prizes, revision: two.revision, dailyLimit: 3 });
+    const three = await publicGame('ruleta');
+    assert.equal((await client('ruleta/result', {}, 'b')).remaining, 1);
+    const identifiers = ['tab-1', 'tab-2', 'tab-3'];
+    const concurrent = await Promise.all(identifiers.map(id => fetch(server + 'games/ruleta/spin', {
+      method: 'POST', headers: { Authorization: 'Bearer b', 'Content-Type': 'application/json' },
+      body: JSON.stringify(spinAt(three, id))
+    })));
+    assert.deepEqual(concurrent.map(response => response.status).sort(), [200, 429, 429]);
+    const winnerIndex = concurrent.findIndex(response => response.ok);
+    const completed = await concurrent[winnerIndex].json();
+    assert.equal(completed.remaining, 0);
+    assert.deepEqual(await client('ruleta/spin', spinAt(three, identifiers[winnerIndex]), 'b'), completed);
+    assert.equal((await admin('overview')).spins.filter(item => item.uid === 'b').length, 3);
+
+    await admin('ruleta/save', { active: true, prizes, dailyLimit: 1, revision: three.revision });
+    const reduced = await client('ruleta/result', {}, 'b');
+    assert.equal(reduced.dailyLimit, 1);
+    assert.equal(reduced.remaining, 0);
+    assert.equal(reduced.results.length, 3);
+    clock = new Date('2027-01-02T06:00:00Z');
+    const tomorrow = await client('ruleta/result', {}, 'b');
+    assert.equal(tomorrow.day, '2027-01-02');
+    assert.equal(tomorrow.remaining, 1);
+    assert.deepEqual(tomorrow.results, []);
+  });
 });
