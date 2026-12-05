@@ -3,7 +3,7 @@ const express = require('express');
 const cors = require('cors');
 const { fal } = require('@fal-ai/client');
 const { initializeApp, getApps, cert, applicationDefault } = require('firebase-admin/app');
-const { getFirestore } = require('firebase-admin/firestore');
+const { FieldPath, getFirestore } = require('firebase-admin/firestore');
 const { installAdminRoutes } = require('./admin-routes');
 const { installPublicGallery } = require('./gallery-catalog');
 const { getAuth } = require('firebase-admin/auth');
@@ -42,6 +42,26 @@ function createApp(deps = {}) {
   installPublicGallery(app, { db, route });
   installAdminRoutes(app, { db, authenticate: authorize(false), route, env, send: deps.fetch || fetch });
   app.use('/api', authorize(env.REQUIRE_APP_CHECK === 'true'));
+  const clientRoles = ['client', 'CLIENT', 'Client'];
+  app.post('/api/expedientes/clients', route(async (req, res) => {
+    if (!['barber', 'admin'].includes(req.user.role)) throw httpError(403, 'No tienes acceso a Expedientes.');
+    const { after } = req.body || {};
+    if (after !== undefined && !documentId(after)) throw httpError(400, 'Página inválida.');
+    const pageSize = 200;
+    let query = db.collection('users').where('role', 'in', clientRoles)
+      .orderBy(FieldPath.documentId()).select('name');
+    if (after !== undefined) query = query.startAfter(after);
+    const snapshot = await query.limit(pageSize + 1).get();
+    const page = snapshot.docs.slice(0, pageSize);
+    res.json({
+      clients: page.map(doc => {
+        const name = doc.get('name');
+        return { id: doc.id, name: typeof name === 'string' ? name : '' };
+      }),
+      next: snapshot.size > pageSize ? page.at(-1).id : null,
+      canDelete: req.user.role === 'admin'
+    });
+  }));
   app.post('/api/reminders/preferences', route(async (req, res) => {
     if (req.body?.action === 'enable' && req.user.role !== 'client') throw httpError(403, 'Los recordatorios de corte están disponibles para clientes.');
     res.json(await updatePreferences(db, req.user.uid, req.body));
@@ -50,24 +70,36 @@ function createApp(deps = {}) {
     res.json(await validateReminder(db, req.user.uid, req.body));
   }));
   app.post('/api/media/upload-signature', route(async (req, res) => {
-    mediaConfigured();
     const { purpose, uploadId } = req.body;
+    if (purpose === 'haircut' && req.user.role !== 'client') throw httpError(403, 'Solo los clientes pueden registrar cortes.');
+    mediaConfigured();
     if (!['haircut', 'tryon'].includes(purpose) || !documentId(uploadId)) throw httpError(400, 'Solicitud de subida inválida.');
     const upload = await reserveUpload(db, req.user.uid, purpose, cloudName, uploadId);
     const params = { public_id: upload.publicId, timestamp: Math.floor(Date.now() / 1000), overwrite: false, upload_preset: env.CLOUDINARY_UPLOAD_PRESET };
     res.json({ cloudName, apiKey: env.CLOUDINARY_API_KEY, params, signature: sign(params, secret), uploadId });
   }));
   app.post('/api/haircuts', route(async (req, res) => {
+    if (req.user.role !== 'client') throw httpError(403, 'Solo los clientes pueden registrar cortes.');
     mediaConfigured(); res.json(await saveHaircut(db, req.user.uid, req.body, cloudName, secret));
   }));
   app.post('/api/haircuts/delete', route(async (req, res) => {
+    const { clientId, haircutId } = req.body || {};
+    const fromRecords = clientId !== undefined;
+    if (req.user.role !== (fromRecords ? 'admin' : 'client')) {
+      throw httpError(403, 'No tienes permiso para eliminar esta fotografía.');
+    }
+    if (!documentId(haircutId) || (fromRecords && !documentId(clientId))) throw httpError(400, 'Corte inválido.');
+    if (fromRecords) {
+      const client = await db.doc(`users/${clientId}`).get();
+      if (!clientRoles.includes(client.data()?.role)) throw httpError(404, 'Cliente no encontrado.');
+    }
     mediaConfigured();
-    if (!documentId(req.body.haircutId)) throw httpError(400, 'Corte inválido.');
-    const photo = db.doc(`users/${req.user.uid}/haircuts/${req.body.haircutId}`);
+    const ownerId = fromRecords ? clientId : req.user.uid;
+    const photo = db.doc(`users/${ownerId}/haircuts/${haircutId}`);
     const snapshot = await photo.get();
     if (!snapshot.exists) return res.json({ success: true });
     const storedId = snapshot.data().publicId;
-    const verifiedOwner = typeof storedId === 'string' && storedId.startsWith(`guerrero/users/${req.user.uid}/haircut/`);
+    const verifiedOwner = typeof storedId === 'string' && storedId.startsWith(`guerrero/users/${ownerId}/haircut/`);
     // Legacy clients could store any URL. A legacy reference is not proof of asset ownership.
     if (verifiedOwner) {
       const publicId = cloudPublicId(snapshot.data().imageUrl, cloudName);
@@ -77,7 +109,7 @@ function createApp(deps = {}) {
       const result = await response.json();
       if (!response.ok || !['ok', 'not found'].includes(result.result)) throw httpError(502, 'No se pudo eliminar la fotografía. Intenta nuevamente.');
     }
-    const batch = db.batch(); batch.delete(photo); batch.delete(db.doc(`wall_posts/${req.user.uid}_${photo.id}`)); await batch.commit();
+    const batch = db.batch(); batch.delete(photo); batch.delete(db.doc(`wall_posts/${ownerId}_${photo.id}`)); await batch.commit();
     res.json({ success: true, assetDeleted: verifiedOwner });
   }));
   app.post('/api/generar-corte', route(async (req, res) => {

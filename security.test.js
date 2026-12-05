@@ -76,7 +76,7 @@ test('real Firestore transactions enforce quotas, receipts and 200 concurrent HT
     await db.doc(`users/${user}/haircuts/legacy`).set({ imageUrl: 'https://res.cloudinary.com/cloud/image/upload/v123/guerrero/users/another/haircut/private.jpg' });
     let destroyCalls = 0;
     const app = createApp({ db, env: { CLOUDINARY_CLOUD_NAME: 'cloud', CLOUDINARY_API_SECRET: 'test-secret', CLOUDINARY_API_KEY: 'test-key', CLOUDINARY_UPLOAD_PRESET: 'signed' },
-      authenticate: (req, res, next) => { req.user = { uid: user }; next(); },
+      authenticate: (req, res, next) => { req.user = { uid: user, role: 'client' }; next(); },
       fetch: async () => { destroyCalls++; throw Error('Must not destroy an unverified asset'); } });
     const server = app.listen(0, '127.0.0.1');
     await new Promise(r => server.once('listening', r));
@@ -104,7 +104,7 @@ test('real Firestore transactions enforce quotas, receipts and 200 concurrent HT
     await assert.rejects(reserveUpload(db, user, 'haircut', 'cloud', 'replacement'), { status: 429 });
     let destroyCalls = 0;
     const app = createApp({ db, env: { CLOUDINARY_CLOUD_NAME: 'cloud', CLOUDINARY_API_SECRET: 'test-secret', CLOUDINARY_API_KEY: 'test-key', CLOUDINARY_UPLOAD_PRESET: 'signed' },
-      authenticate: (req, res, next) => { req.user = { uid: user }; next(); },
+      authenticate: (req, res, next) => { req.user = { uid: user, role: 'client' }; next(); },
       fetch: async (url, options) => {
         destroyCalls++;
         assert.equal(url, 'https://api.cloudinary.com/v1_1/cloud/image/destroy');
@@ -129,6 +129,81 @@ test('real Firestore transactions enforce quotas, receipts and 200 concurrent HT
       assert.equal((await saveHaircut(db, user, receipt, 'cloud', 'test-secret')).id, 'replacement');
       await assert.rejects(reserveUpload(db, user, 'haircut', 'cloud', 'over-limit'), { status: 429 });
       assert.equal((await db.doc(`users/${user}/haircuts/last-week`).get()).exists, true);
+    } finally { server.closeAllConnections(); await new Promise(r => server.close(r)); }
+  });
+  await t.test('records expose only client names and IDs to staff and reserve deletion for admins', async () => {
+    const { createApp } = require('./app');
+    const start = 'zz-records-' + crypto.randomUUID();
+    const ids = Array.from({ length: 201 }, (_, i) => start + '-' + String(i).padStart(3, '0'));
+    const [owner, other] = ids;
+    const barber = start + '-barber';
+    const admin = start + '-admin';
+    const disabled = start + '-disabled';
+    const batch = db.batch();
+    for (const [index, id] of ids.entries()) {
+      batch.set(db.doc(`users/${id}`), {
+        name: 'Cliente ' + index, role: index === 200 ? 'Client' : 'client',
+        status: index === 200 ? 'DISABLED' : 'ACTIVE', email: 'private@example.invalid'
+      });
+    }
+    for (const [uid, role, status] of [[barber, 'BARBER', 'ACTIVE'], [admin, 'admin', 'ACTIVE'], [disabled, 'barber', 'DISABLED']]) {
+      batch.set(db.doc(`users/${uid}`), { name: 'Staff', role, status });
+    }
+    const publicId = `guerrero/users/${owner}/haircut/owned`;
+    const photo = db.doc(`users/${owner}/haircuts/owned`);
+    const wall = db.doc(`wall_posts/${owner}_owned`);
+    const otherPhoto = db.doc(`users/${other}/haircuts/owned`);
+    batch.set(photo, { publicId, imageUrl: `https://res.cloudinary.com/cloud/image/upload/v123/${publicId}.jpg` });
+    batch.set(wall, { userId: owner });
+    batch.set(otherPhoto, { imageUrl: 'https://example.invalid/other.jpg' });
+    await batch.commit();
+
+    const destroyed = [];
+    const app = createApp({ db, env: { CLOUDINARY_CLOUD_NAME: 'cloud', CLOUDINARY_API_SECRET: 'test-secret', CLOUDINARY_API_KEY: 'test-key', CLOUDINARY_UPLOAD_PRESET: 'signed' },
+      authenticate: authentication({ db, auth: { verifyIdToken: async uid => ({ uid }) } }),
+      fetch: async (_, options) => {
+        destroyed.push(options.body.get('public_id'));
+        return { ok: true, json: async () => ({ result: 'ok' }) };
+      } });
+    const server = app.listen(0, '127.0.0.1');
+    await new Promise(r => server.once('listening', r));
+    const post = async (path, uid, body) => {
+      const headers = { 'Content-Type': 'application/json' };
+      if (uid) headers.Authorization = `Bearer ${uid}`;
+      const response = await fetch(`http://127.0.0.1:${server.address().port}/api/${path}`, { method: 'POST', headers, body: JSON.stringify(body) });
+      return { status: response.status, data: await response.json() };
+    };
+    try {
+      const directory = 'expedientes/clients';
+      assert.equal((await post(directory, null, {})).status, 401);
+      assert.equal((await post(directory, owner, {})).status, 403);
+      assert.equal((await post(directory, disabled, {})).status, 403);
+      const first = await post(directory, barber, { after: start });
+      assert.equal(first.status, 200);
+      assert.equal(first.data.canDelete, false);
+      assert.deepEqual(first.data.clients, ids.slice(0, 200).map((id, i) => ({ id, name: 'Cliente ' + i })));
+      const second = await post(directory, admin, { after: first.data.next });
+      assert.equal(second.status, 200);
+      assert.equal(second.data.canDelete, true);
+      assert.deepEqual(second.data.clients, [{ id: ids.at(-1), name: 'Cliente 200' }]);
+      assert.equal(second.data.next, null);
+
+      assert.equal((await post('media/upload-signature', barber, { purpose: 'haircut', uploadId: 'new' })).status, 403);
+      assert.equal((await post('haircuts', barber, {})).status, 403);
+      assert.equal((await post('haircuts/delete', barber, { haircutId: 'owned' })).status, 403);
+      const target = { clientId: owner, haircutId: 'owned' };
+      for (const uid of [barber, other, disabled]) assert.equal((await post('haircuts/delete', uid, target)).status, 403);
+      assert.equal((await post('haircuts/delete', admin, { ...target, clientId: barber })).status, 404);
+      assert.equal((await photo.get()).exists, true);
+      assert.equal((await wall.get()).exists, true);
+      assert.deepEqual(destroyed, []);
+
+      assert.equal((await post('haircuts/delete', admin, target)).status, 200);
+      assert.equal((await post('haircuts/delete', admin, target)).status, 200);
+      assert.equal((await photo.get()).exists, false);
+      assert.equal((await wall.get()).exists, false);
+      assert.equal((await otherPhoto.get()).exists, true);
+      assert.deepEqual(destroyed, [publicId]);
     } finally { server.closeAllConnections(); await new Promise(r => server.close(r)); }
   });
   await t.test('200 requests bound provider concurrency and safely reject overload', async () => {
