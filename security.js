@@ -34,7 +34,9 @@ function authentication({ auth, db, appCheck, requireAppCheck = false }) {
       const attestation = req.headers['x-firebase-appcheck'];
       if (requireAppCheck && !attestation) throw httpError(401, 'No se pudo verificar la aplicación.');
       if (attestation) { try { await appCheck.verifyToken(attestation); } catch { throw httpError(401, 'No se pudo verificar la aplicación.'); } }
-      req.user = { uid: decoded.uid, email: decoded.email || '', role: String(user.data().role || 'client').toLowerCase() };
+      const profile = user.data();
+      req.user = { uid: decoded.uid, email: decoded.email || '', role: String(profile.role || 'client').toLowerCase(),
+        name: typeof profile.name === 'string' ? profile.name.slice(0, 100) : '' };
       next();
     } catch (e) { next(e); }
   };

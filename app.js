@@ -6,6 +6,7 @@ const { initializeApp, getApps, cert, applicationDefault } = require('firebase-a
 const { FieldPath, getFirestore } = require('firebase-admin/firestore');
 const { installAdminRoutes } = require('./admin-routes');
 const { installPublicGallery } = require('./gallery-catalog');
+const { installGames } = require('./games');
 const { getAuth } = require('firebase-admin/auth');
 const { getAppCheck } = require('firebase-admin/app-check');
 const { HAIRCUTS, ALIASES, getHaircutPrompt, getHaircutsList } = require('./haircuts');
@@ -30,6 +31,8 @@ function createApp(deps = {}) {
   let active = 0;
   const origins = new Set(['https://guerreroba-admin.web.app', 'https://guerreroba-admin.firebaseapp.com', ...(env.ALLOWED_ORIGINS || '').split(',').map(value => value.trim())]);
   app.disable('x-powered-by');
+  // Only these configurations are public. Requests with an ID token use the allowlist below.
+  app.get(['/api/games/ruleta', '/api/games/sorteos'], cors());
   app.use(cors({ origin: (origin, cb) => cb(null, !origin || origins.has(origin)), methods: ['GET', 'POST', 'OPTIONS'], allowedHeaders: ['Content-Type', 'Authorization', 'X-Firebase-AppCheck', 'Idempotency-Key'] }));
   app.use(express.json({ limit: '16kb' }));
   app.use((req, res, next) => { res.set('Cache-Control', 'no-store'); next(); });
@@ -41,6 +44,7 @@ function createApp(deps = {}) {
   const authorize = requireAppCheck => deps.authenticate || authentication({ auth: getAuth(), db, appCheck: getAppCheck(), requireAppCheck });
   installPublicGallery(app, { db, route });
   installAdminRoutes(app, { db, authenticate: authorize(false), route, env, send: deps.fetch || fetch });
+  installGames(app, { db, authenticate: authorize(false), route });
   app.use('/api', authorize(env.REQUIRE_APP_CHECK === 'true'));
   const clientRoles = ['client', 'CLIENT', 'Client'];
   app.post('/api/expedientes/clients', route(async (req, res) => {
