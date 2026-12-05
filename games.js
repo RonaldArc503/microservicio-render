@@ -13,6 +13,7 @@ const defaultPrizes = [
   { short: 'Sin premio', label: 'Sin premio esta vez', chance: 50 }
 ];
 const defaultRoulette = { active: false, prizes: defaultPrizes, revision: null };
+const defaultListWheel = { active: false, participants: [], winningSpins: [], draws: [], roundId: null, revision: null };
 const defaultRaffle = { active: false, title: '', prize: '', count: 0, winner: null, revision: null };
 const label = (value, max) => typeof value === 'string' && value.trim().length > 0 && value.trim().length <= max;
 
@@ -22,6 +23,7 @@ function spinPrize(prizes, number) {
 
 function installGames(app, { db, authenticate, route, now = () => new Date() }) {
   const roulette = () => db.doc('games/roulette');
+  const listWheel = () => db.doc('games/roulette-list');
   const raffle = month => db.doc('games/raffle-' + month);
   const daySpins = day => roulette().collection('days').doc(day).collection('spins');
   const today = () => dateFormat.format(now());
@@ -37,7 +39,7 @@ function installGames(app, { db, authenticate, route, now = () => new Date() }) 
     return month;
   };
   const guardRevision = (request, stored) => {
-    if (request.revision !== stored.revision) throw httpError(409, 'La configuración cambió. Actualiza la vista e inténtalo otra vez.');
+    if (request?.revision !== stored.revision) throw httpError(409, 'La configuración cambió. Actualiza la vista e inténtalo otra vez.');
   };
   const audit = (tx, actor, action, targetId, details) => tx.create(db.collection('adminAudit').doc(), {
     action, targetId, actorId: actor.uid, actorEmail: actor.email, details,
@@ -51,9 +53,16 @@ function installGames(app, { db, authenticate, route, now = () => new Date() }) 
     active: month === currentMonth && config.active, title: config.title, prize: config.prize, revision: config.revision,
     month, currentMonth, winner: config.winner?.ticket ?? null
   });
+  const publicList = config => config?.active ? {
+    roundId: config.roundId, participants: config.participants, winningSpins: config.winningSpins, draws: config.draws
+  } : null;
 
   app.get('/api/games/ruleta', route(async (_, res) => {
-    res.json(publicRoulette((await roulette().get()).data() || defaultRoulette, today()));
+    const [settings, list] = await Promise.all([roulette().get(), listWheel().get()]);
+    res.json({ ...publicRoulette(settings.data() || defaultRoulette, today()), round: publicList(list.data()) });
+  }));
+  app.get('/api/games/ruleta/lista', route(async (_, res) => {
+    res.json({ round: publicList((await listWheel().get()).data()) });
   }));
   app.get('/api/games/sorteos', route(async (req, res) => {
     const currentMonth = thisMonth();
@@ -71,7 +80,8 @@ function installGames(app, { db, authenticate, route, now = () => new Date() }) 
     const day = today();
     const ref = daySpins(day).doc(req.user.uid);
     const result = await db.runTransaction(async tx => {
-      const [settings, previous] = await Promise.all([tx.get(roulette()), tx.get(ref)]);
+      const [settings, previous, list] = await Promise.all([tx.get(roulette()), tx.get(ref), tx.get(listWheel())]);
+      if (list.get('active')) throw httpError(409, 'La ruleta por lista solo puede girarla el administrador.');
       if (previous.exists) return previous.get('result');
       const config = settings.data() || defaultRoulette;
       if (!config.active) throw httpError(409, 'La ruleta está pausada.');
@@ -111,16 +121,82 @@ function installGames(app, { db, authenticate, route, now = () => new Date() }) 
   adminPost('overview', async (req, res) => {
     const month = req.body?.month ? raffleMonth(req) : thisMonth();
     const day = today();
-    const [wheel, drawing, spins] = await Promise.all([
-      roulette().get(), raffle(month).get(), daySpins(day).orderBy('createdAt', 'desc').limit(20).get()
+    const [wheel, drawing, spins, list] = await Promise.all([
+      roulette().get(), raffle(month).get(), daySpins(day).orderBy('createdAt', 'desc').limit(20).get(), listWheel().get()
     ]);
     res.json({
       month, currentMonth: day.slice(0, 7), roulette: wheel.data() || defaultRoulette,
+      listWheel: list.data() || defaultListWheel,
       raffle: drawing.data() || defaultRaffle, day,
       spins: spins.docs.map(doc => ({
         uid: doc.id, clientName: doc.get('clientName') || '', label: doc.get('result.label'), at: doc.get('createdAt').toMillis()
       }))
     });
+  });
+
+  adminPost('ruleta/lista/publicar', async (req, res) => {
+    const { participants, winningSpins } = req.body || {};
+    if (!Array.isArray(participants) || participants.length < 2 || participants.length > 60 ||
+      !participants.every(name => label(name, 60) && !/[\r\n\u0000-\u001f]/u.test(name))) {
+      throw httpError(400, 'Ingresa de 2 a 60 nombres, uno por línea, de hasta 60 caracteres.');
+    }
+    const names = participants.map(name => name.trim().replace(/\s+/g, ' '));
+    if (new Set(names.map(name => name.normalize('NFC').toLocaleLowerCase('es'))).size !== names.length) {
+      throw httpError(400, 'Hay nombres repetidos. Usa apodos distintos para distinguirlos.');
+    }
+    if (!Array.isArray(winningSpins) || !winningSpins.length ||
+      winningSpins.length > names.length || new Set(winningSpins).size !== winningSpins.length ||
+      !winningSpins.every(number => Number.isInteger(number) && number >= 1 && number <= names.length)) {
+      throw httpError(400, 'Indica salidas ganadoras distintas dentro del número de participantes.');
+    }
+    const ref = listWheel();
+    const positions = [...winningSpins].sort((first, second) => first - second);
+    const round = await db.runTransaction(async tx => {
+      const config = (await tx.get(ref)).data() || defaultListWheel;
+      guardRevision(req.body, config);
+      if (config.active) throw httpError(409, 'Cierra la ruleta publicada antes de iniciar una nueva.');
+      const roundId = randomUUID();
+      const round = { active: true, participants: names, winningSpins: positions, draws: [], roundId, revision: randomUUID() };
+      tx.set(ref, round);
+      audit(tx, req.user, 'GAMES_LIST_WHEEL_PUBLISHED', roundId, { participants: names.length, winningSpins: positions });
+      return round;
+    });
+    res.json({ round });
+  });
+
+  adminPost('ruleta/lista/girar', async (req, res) => {
+    const ref = listWheel();
+    const round = await db.runTransaction(async tx => {
+      const config = (await tx.get(ref)).data() || defaultListWheel;
+      guardRevision(req.body, config);
+      if (!config.active || config.draws.length >= config.winningSpins.at(-1)) {
+        throw httpError(409, 'Esta ruleta no tiene salidas pendientes.');
+      }
+      const used = new Set(config.draws.map(draw => draw.index));
+      const available = config.participants.map((_, index) => index).filter(index => !used.has(index));
+      const index = available[randomInt(available.length)];
+      const spin = config.draws.length + 1;
+      const draw = { index, rank: config.winningSpins.indexOf(spin) + 1 };
+      const round = { ...config, draws: [...config.draws, draw], revision: randomUUID() };
+      tx.update(ref, { draws: round.draws, revision: round.revision });
+      audit(tx, req.user, 'GAMES_LIST_WHEEL_SPUN', config.roundId, { spin, rank: draw.rank, name: config.participants[index] });
+      return round;
+    });
+    res.json({ round });
+  });
+
+  adminPost('ruleta/lista/cerrar', async (req, res) => {
+    const ref = listWheel();
+    const round = await db.runTransaction(async tx => {
+      const config = (await tx.get(ref)).data() || defaultListWheel;
+      guardRevision(req.body, config);
+      if (!config.active) return config;
+      const ended = { active: false, revision: randomUUID() };
+      tx.update(ref, ended);
+      audit(tx, req.user, 'GAMES_LIST_WHEEL_CLOSED', config.roundId, { draws: config.draws.length });
+      return { ...config, ...ended };
+    });
+    res.json({ round });
   });
 
   adminPost('ruleta/save', async (req, res) => {

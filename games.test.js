@@ -23,7 +23,7 @@ test('the production app serves public game settings and allows signed requests 
   await new Promise(resolve => http.once('listening', resolve));
   t.after(() => new Promise(resolve => http.close(resolve)));
   const base = `http://127.0.0.1:${http.address().port}/api/games/`;
-  for (const game of ['ruleta', 'sorteos']) {
+  for (const game of ['ruleta', 'ruleta/lista', 'sorteos']) {
     const response = await fetch(base + game, { headers: { Origin: 'https://other.example.test' } });
     assert.equal(response.status, 200);
     assert.equal(response.headers.get('access-control-allow-origin'), '*');
@@ -138,4 +138,35 @@ test('Games enforces roles, periods, deduplication and an irreversible draw', {
   assert.equal(archive.currentMonth, '2027-01');
   assert.equal(archive.active, false);
   assert.equal(archive.winner, winner.winner);
+
+  const participants = ['Ana', 'Beto', 'Cris', 'Dani'];
+  const publish = { participants, winningSpins: [3], revision: null };
+  await call('admin/games/ruleta/lista/publicar', 403, 'a', publish);
+  await call('admin/games/ruleta/lista/girar', 403, 'barber', {});
+  await admin('ruleta/lista/publicar', { ...publish, participants: ['Ana', ' ana '] }, 400);
+  await admin('ruleta/lista/publicar', { ...publish, winningSpins: [5] }, 400);
+  const first = (await admin('ruleta/lista/publicar', publish)).round;
+  const publicList = (await publicGame('ruleta/lista')).round;
+  assert.deepEqual(publicList.participants, participants);
+  assert.equal(publicList.revision, undefined);
+  assert.deepEqual((await publicGame('ruleta')).round, publicList);
+  await admin('ruleta/lista/publicar', { ...publish, revision: first.revision }, 409);
+  await client('ruleta/spin', {}, 'a', 409);
+  await call('admin/games/ruleta/lista/girar', 401, null, { revision: first.revision });
+
+  const roundSpin = revision => admin('ruleta/lista/girar', { revision }).then(response => response.round);
+  const next = await roundSpin(first.revision);
+  await admin('ruleta/lista/girar', { revision: first.revision }, 409);
+  const third = await roundSpin((await roundSpin(next.revision)).revision);
+  assert.deepEqual(third.draws.map(draw => draw.rank), [0, 0, 1]);
+  assert.equal(new Set(third.draws.map(draw => draw.index)).size, 3);
+  await admin('ruleta/lista/girar', { revision: third.revision }, 409);
+  assert.equal((await publicGame('ruleta/lista')).round.draws.length, 3);
+  const closedList = (await admin('ruleta/lista/cerrar', { revision: third.revision })).round;
+  assert.equal((await publicGame('ruleta/lista')).round, null);
+  const another = (await admin('ruleta/lista/publicar', { ...publish, winningSpins: [3, 1, 2], revision: closedList.revision })).round;
+  const firstWinner = await roundSpin(another.revision);
+  const finished = await roundSpin((await roundSpin(firstWinner.revision)).revision);
+  assert.deepEqual(finished.draws.map(draw => draw.rank), [1, 2, 3]);
+  assert.equal(new Set(finished.draws.map(draw => draw.index)).size, 3);
 });
