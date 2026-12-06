@@ -10,6 +10,7 @@ const formats = {
   'image/webp': bytes => bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP'
 };
 const cloudName = 'x5mkmw7u';
+const maxPhotoMb = 7;
 const photoId = value => typeof value === 'string' && /^[a-f0-9]{32}$/.test(value);
 const toPhoto = (id, photo) => ({
   id, category: photo.category, title: photo.title, imageUrl: photo.imageUrl, createdAt: photo.createdAt.toMillis()
@@ -71,7 +72,7 @@ async function uploadPhoto(env, send, id, category, bytes, mime) {
 }
 
 function installGalleryAdmin(app, { db, route, env, send }) {
-  const parseImage = express.raw({ type: Object.keys(formats), limit: '5mb' });
+  const parseImage = express.raw({ type: Object.keys(formats), limit: maxPhotoMb * 1024 * 1024 });
   app.post('/api/admin/catalog/photos', parseImage, route(async (req, res) => {
     const { category, title: rawTitle } = req.query;
     const key = req.get('Idempotency-Key');
@@ -111,7 +112,10 @@ function installGalleryAdmin(app, { db, route, env, send }) {
       return photo;
     });
     res.json(toPhoto(id, saved));
-  }));
+  }), (error, req, res, next) => {
+    if (error.type !== 'entity.too.large') return next(error);
+    res.status(413).json({ success: false, error: `La foto supera el límite de ${maxPhotoMb} MB.` });
+  });
   app.post('/api/admin/catalog/photos/retire', route(async (req, res) => {
     const { id } = req.body || {};
     if (!photoId(id)) throw httpError(400, 'Foto inválida.');

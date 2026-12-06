@@ -96,13 +96,18 @@ test('publishes an optimized image to the new catalog and hides it without touch
     return Response.json({ public_id: request.body.get('public_id'), version: 123, format: 'webp', asset_folder: 'guerrero/galeria/hombre' });
   };
   const post = await server(t, db, { env, fetch: send });
-  const image = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aOhQAAAAASUVORK5CYII=', 'base64');
+  const imageHeader = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aOhQAAAAASUVORK5CYII=', 'base64');
+  const image = Buffer.alloc(7 * 1024 * 1024);
+  imageHeader.copy(image);
   const key = crypto.randomUUID();
   const upload = (actor, title = 'Corte nuevo', body = image) => fetch(post.origin + '/api/admin/catalog/photos?category=hombre&title=' + encodeURIComponent(title), {
     method: 'POST', body, headers: { Authorization: 'Bearer ' + actor, 'Content-Type': 'image/png', 'Idempotency-Key': key }
   });
   assert.equal((await upload('client')).status, 403);
   assert.equal((await upload('admin', 'Corte nuevo', Buffer.from('fake png'))).status, 415);
+  const oversize = await upload('admin', 'Corte nuevo', Buffer.concat([image, Buffer.alloc(1)]));
+  assert.equal(oversize.status, 413);
+  assert.match((await oversize.json()).error, /7 MB/);
   const response = await upload('admin');
   assert.equal(response.status, 200, await response.clone().text());
   const photo = await response.json();
