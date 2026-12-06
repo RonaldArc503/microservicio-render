@@ -176,13 +176,21 @@ test('Games enforces roles, periods, deduplication and an irreversible draw', {
   assert.equal(publicList.revision, undefined);
   assert.deepEqual((await publicGame('ruleta')).round, publicList);
   await admin('ruleta/lista/publicar', { ...publish, revision: first.revision }, 409);
-  await client('ruleta/spin', {}, 'a', 409);
   await call('admin/games/ruleta/lista/girar', 401, null, { revision: first.revision });
+  await call('admin/games/ruleta/lista/girar', 403, 'a', { revision: first.revision });
+
+  const prizeWheel = await publicGame('ruleta');
+  const prizeSpin = { day: prizeWheel.day, revision: prizeWheel.revision, requestId: 'while-names-round-is-open' };
+  const roundSpin = revision => admin('ruleta/lista/girar', { revision }).then(response => response.round);
+  const [played, next] = await Promise.all([client('ruleta/spin', prizeSpin), roundSpin(first.revision)]);
+  assert.equal(played.result.label, prizes[1].label);
+  assert.equal(played.remaining, 0);
+  assert.deepEqual((await publicGame('ruleta/lista')).round.draws, next.draws);
+  assert.deepEqual((await client('ruleta/result', {})).result, played.result);
 
   await admin('participacion', { enabled: false, revision: (await admin('overview')).participation.revision });
-  assert.deepEqual((await publicGame('ruleta/lista')).round, publicList);
-  const roundSpin = revision => admin('ruleta/lista/girar', { revision }).then(response => response.round);
-  const next = await roundSpin(first.revision);
+  await client('ruleta/spin', prizeSpin, 'b', 423);
+  assert.deepEqual((await publicGame('ruleta/lista')).round.draws, next.draws);
   await admin('ruleta/lista/girar', { revision: first.revision }, 409);
   const third = await roundSpin((await roundSpin(next.revision)).revision);
   assert.deepEqual(third.draws.map(draw => draw.rank), [0, 0, 1]);

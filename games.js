@@ -114,8 +114,8 @@ function installGames(app, { db, authenticate, route, now = () => new Date() }) 
     if (requestId !== undefined && !documentId(requestId)) throw httpError(400, 'La solicitud de giro es inválida.');
     const ref = daySpins(day).doc(req.user.uid);
     const state = await db.runTransaction(async tx => {
-      const [settings, previous, list, access] = await Promise.all([
-        tx.get(roulette()), tx.get(ref), tx.get(listWheel()), tx.get(participation())
+      const [settings, previous, access] = await Promise.all([
+        tx.get(roulette()), tx.get(ref), tx.get(participation())
       ]);
       const config = settings.data() || defaultRoulette;
       const dailyLimit = dailyLimitFor(config);
@@ -123,7 +123,6 @@ function installGames(app, { db, authenticate, route, now = () => new Date() }) 
       const replay = requestId === undefined ? attempts.at(-1) : attempts.find(spin => spin.requestId === requestId);
       if (replay) return spinState(day, dailyLimit, attempts, replay.result);
       requireParticipation(access);
-      if (list.get('active')) throw httpError(409, 'La ruleta por lista solo puede girarla el administrador.');
       if (!config.active) throw httpError(409, 'La ruleta está pausada.');
       if (req.body?.day !== day || today() !== day) throw httpError(409, 'Cambió el día de juego. Actualiza la vista.');
       if (attempts.length >= dailyLimit) throw httpError(429, 'Ya usaste todos tus giros de hoy.');
