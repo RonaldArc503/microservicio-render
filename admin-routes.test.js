@@ -120,3 +120,65 @@ test('publishes an optimized image to the new catalog and hides it without touch
   assert.equal((await post('catalog/photos/retire', { id: photo.id })).status, 200);
   assert.ok(!(await catalog()).some(row => row.id === photo.id));
 });
+
+test('permanently deletes an authorized catalog image, handles retries, and preserves pagination', {
+  skip: !process.env.FIRESTORE_EMULATOR_HOST
+}, async t => {
+  assert.equal(process.env.GCLOUD_PROJECT, 'demo-guerrero-audit');
+  const { initializeApp, deleteApp } = require('firebase-admin/app');
+  const { getFirestore, Timestamp } = require('firebase-admin/firestore');
+  const app = initializeApp({ projectId: process.env.GCLOUD_PROJECT }, 'gallery-delete-test');
+  const db = getFirestore(app);
+  t.after(() => deleteApp(app));
+  const env = { CLOUDINARY_CLOUD_NAME: 'x5mkmw7u', CLOUDINARY_API_KEY: 'test',
+    CLOUDINARY_API_SECRET: 'test', CLOUDINARY_UPLOAD_PRESET: 'test' };
+  const destroyed = [];
+  let uploadCount = 0;
+  const send = async (url, request) => {
+    if (url.endsWith('/image/upload')) {
+      uploadCount++;
+      return Response.json({ public_id: request.body.get('public_id'), asset_folder: request.body.get('asset_folder'),
+        version: 123, format: 'webp' });
+    }
+    assert.equal(url, 'https://api.cloudinary.com/v1_1/x5mkmw7u/image/destroy');
+    assert.equal(request.body.get('invalidate'), 'true');
+    destroyed.push(request.body.get('public_id'));
+    if (destroyed.length === 1) throw new Error('Response lost after deletion');
+    return Response.json({ result: 'not found' });
+  };
+
+  const post = await server(t, db, { env, fetch: send });
+  const photoBytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aOhQAAAAASUVORK5CYII=', 'base64');
+  const key = crypto.randomUUID();
+  const upload = () => fetch(post.origin + '/api/admin/catalog/photos?category=ninos&title=Ninos', {
+    method: 'POST', body: photoBytes,
+    headers: { Authorization: 'Bearer admin', 'Content-Type': 'image/png', 'Idempotency-Key': key }
+  });
+  const created = await upload();
+  assert.equal(created.status, 200);
+  const { id } = await created.json();
+  const otherId = 'a'.repeat(32);
+  await db.doc('galleryPhotos/' + otherId).set({ category: 'hombre', title: 'Conservar', active: true,
+    createdAt: Timestamp.fromMillis(100), imageUrl: 'https://res.cloudinary.com/drz8epbgr/image/upload/legacy.webp' });
+  const remove = (id, actor) => post('catalog/photos/delete', { id }, actor);
+  assert.equal((await remove(id, 'barber')).status, 403);
+  assert.equal((await remove(id, 'client')).status, 403);
+  assert.equal((await remove(otherId)).status, 400);
+  assert.equal(destroyed.length, 0);
+  assert.equal((await remove(id)).status, 502);
+  const ref = db.doc('galleryPhotos/' + id);
+  assert.equal((await ref.get()).get('active'), true);
+  assert.equal((await upload()).status, 410);
+  assert.deepEqual((await remove(id)).body, { success: true });
+  assert.deepEqual((await remove(id)).body, { success: true });
+  assert.deepEqual(destroyed, [`guerrero/galeria/ninos/${id}`, `guerrero/galeria/ninos/${id}`]);
+  assert.equal((await upload()).status, 410);
+  assert.equal(uploadCount, 1);
+  assert.equal((await ref.get()).get('imageUrl'), undefined);
+  assert.equal((await db.doc('adminAudit/catalog_deleted_' + id).get()).get('action'), 'IMAGE_DELETED');
+  const gallery = await (await fetch(post.origin + '/api/gallery')).json();
+  assert.ok(!gallery.rows.some(row => row.id === id));
+  const page = await fetch(post.origin + '/api/gallery?after=' + id);
+  assert.equal(page.status, 200);
+  assert.ok((await page.json()).rows.some(row => row.id === otherId));
+});

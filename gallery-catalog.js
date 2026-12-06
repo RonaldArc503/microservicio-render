@@ -1,7 +1,7 @@
 const { createHash } = require('node:crypto');
 const express = require('express');
 const { FieldPath, FieldValue, Timestamp } = require('firebase-admin/firestore');
-const { documentId, httpError, sign } = require('./security');
+const { cloudPublicId, documentId, httpError, sign } = require('./security');
 
 const categories = new Set(['hombre', 'mis_cortes', 'mujer', 'ninos', 'destacados_mundial', 'rayas', 'mundial', 'antes_despues']);
 const formats = {
@@ -12,6 +12,8 @@ const formats = {
 const cloudName = 'x5mkmw7u';
 const maxPhotoMb = 7;
 const photoId = value => typeof value === 'string' && /^[a-f0-9]{32}$/.test(value);
+const galleryPublicId = (category, id) => `guerrero/galeria/${category}/${id}`;
+const deletionRequested = photo => photo?.deleting === true || Boolean(photo?.deletedAt);
 const toPhoto = (id, photo) => ({
   id, category: photo.category, title: photo.title, imageUrl: photo.imageUrl, createdAt: photo.createdAt.toMillis()
 });
@@ -42,7 +44,7 @@ async function uploadPhoto(env, send, id, category, bytes, mime) {
     throw httpError(503, 'La cuenta de Cloudinary para el catálogo no está disponible.');
   }
   const folder = 'guerrero/galeria/' + category;
-  const publicId = folder + '/' + id;
+  const publicId = galleryPublicId(category, id);
   const resize = 'c_limit,w_1600,h_1600';
   const params = {
     public_id: publicId, asset_folder: folder, timestamp: Math.floor(Date.now() / 1000), overwrite: false,
@@ -69,6 +71,21 @@ async function uploadPhoto(env, send, id, category, bytes, mime) {
   }
   const delivery = image.format === 'webp' ? '' : resize + ',f_webp/';
   return 'https://res.cloudinary.com/' + cloudName + '/image/upload/' + delivery + 'v' + image.version + '/' + publicId + '.webp';
+}
+
+async function destroyPhoto(env, send, publicId) {
+  if (env.CLOUDINARY_CLOUD_NAME !== cloudName || !env.CLOUDINARY_API_KEY || !env.CLOUDINARY_API_SECRET) {
+    throw httpError(503, 'La cuenta de Cloudinary para el catálogo no está disponible.');
+  }
+  const params = { public_id: publicId, timestamp: Math.floor(Date.now() / 1000), invalidate: true };
+  const body = new URLSearchParams({ ...params, api_key: env.CLOUDINARY_API_KEY, signature: sign(params, env.CLOUDINARY_API_SECRET) });
+  const response = await send(`https://api.cloudinary.com/v1_1/${cloudName}/image/destroy`, {
+    method: 'POST', body, signal: AbortSignal.timeout(20000)
+  }).catch(() => { throw httpError(502, 'No se pudo confirmar el borrado de la foto. Reintenta.'); });
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok || !['ok', 'not found'].includes(result?.result)) {
+    throw httpError(502, 'No se pudo confirmar el borrado de la foto. Reintenta.');
+  }
 }
 
 function installGalleryAdmin(app, { db, route, env, send }) {
@@ -99,18 +116,24 @@ function installGalleryAdmin(app, { db, route, env, send }) {
       tx.create(ref, { fingerprint });
       return null;
     });
+    if (deletionRequested(existing)) throw httpError(410, 'Esta foto se eliminó del catálogo.');
     if (existing?.imageUrl) return res.json(toPhoto(id, existing));
     const imageUrl = await uploadPhoto(env, send, id, category, req.body, mime);
     const photo = { category, title, imageUrl, fingerprint, active: true, createdAt: Timestamp.now() };
     const saved = await db.runTransaction(async tx => {
       const current = await tx.get(ref);
       const value = verify(current.data());
+      if (deletionRequested(value)) return null;
       if (value.imageUrl) return value;
       tx.update(ref, photo);
       tx.create(audit, { action: 'IMAGE_CREATED', targetId: id, actorId: req.user.uid, actorEmail: req.user.email || '',
         details: { category, name: title }, source: 'ADMIN_PANEL', createdAt: FieldValue.serverTimestamp() });
       return photo;
     });
+    if (!saved) {
+      await destroyPhoto(env, send, galleryPublicId(category, id));
+      throw httpError(410, 'Esta foto se eliminó del catálogo.');
+    }
     res.json(toPhoto(id, saved));
   }), (error, req, res, next) => {
     if (error.type !== 'entity.too.large') return next(error);
@@ -129,6 +152,37 @@ function installGalleryAdmin(app, { db, route, env, send }) {
       tx.create(audit, { action: 'IMAGE_RETIRED', targetId: id, actorId: req.user.uid, actorEmail: req.user.email || '',
         details: { category: photo.get('category'), name: photo.get('title') }, source: 'ADMIN_PANEL', createdAt: FieldValue.serverTimestamp() });
     });
+    res.json({ success: true });
+  }));
+
+  app.post('/api/admin/catalog/photos/delete', route(async (req, res) => {
+    const { id } = req.body || {};
+    if (!photoId(id)) throw httpError(400, 'Foto inválida.');
+    const ref = db.doc('galleryPhotos/' + id);
+    const publicId = await db.runTransaction(async tx => {
+      const snapshot = await tx.get(ref);
+      if (!snapshot.exists) throw httpError(404, 'No se encontró la foto.');
+      const photo = snapshot.data();
+      if (photo.deletedAt) return null;
+      if (!categories.has(photo.category) || !photo.imageUrl) throw httpError(409, 'La foto no está disponible para eliminar.');
+      const expected = galleryPublicId(photo.category, id);
+      if (cloudPublicId(photo.imageUrl, cloudName) !== expected) throw httpError(409, 'No se pudo verificar la foto.');
+      if (!photo.deleting) tx.update(ref, { deleting: true });
+      return expected;
+    });
+    if (publicId) {
+      await destroyPhoto(env, send, publicId);
+      const audit = db.doc('adminAudit/catalog_deleted_' + id);
+      await db.runTransaction(async tx => {
+        const photo = (await tx.get(ref)).data();
+        if (photo.deletedAt) return;
+        // Keep the cursor and upload fingerprint so pagination and old retries remain valid.
+        tx.set(ref, { createdAt: photo.createdAt, ...(photo.fingerprint && { fingerprint: photo.fingerprint }),
+          active: false, deletedAt: FieldValue.serverTimestamp() });
+        tx.create(audit, { action: 'IMAGE_DELETED', targetId: id, actorId: req.user.uid, actorEmail: req.user.email || '',
+          details: { category: photo.category, name: photo.title }, source: 'ANDROID', createdAt: FieldValue.serverTimestamp() });
+      });
+    }
     res.json({ success: true });
   }));
 }
