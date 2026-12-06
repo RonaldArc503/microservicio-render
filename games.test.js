@@ -83,7 +83,8 @@ test('Games enforces roles, periods, deduplication and an irreversible draw', {
   await client('ruleta/spin', {}, 'a', 409);
 
   const prizes = overview.roulette.prizes.map((prize, index) => ({ ...prize, chance: index === 1 ? 100 : 0 }));
-  await admin('ruleta/save', { active: true, prizes: prizes.slice(1), revision: null }, 400);
+  await admin('ruleta/save', { active: true, prizes: prizes.slice(1, 2), revision: null }, 400);
+  await admin('ruleta/save', { active: true, prizes: [...prizes, ...Array(7).fill(prizes[0])], revision: null }, 400);
   await admin('ruleta/save', { active: true, prizes, revision: null });
   await admin('ruleta/save', { active: false, prizes, revision: null }, 409);
   const wheel = await publicGame('ruleta');
@@ -204,6 +205,24 @@ test('Games enforces roles, periods, deduplication and an irreversible draw', {
   const finished = await roundSpin((await roundSpin(firstWinner.revision)).revision);
   assert.deepEqual(finished.draws.map(draw => draw.rank), [1, 2, 3]);
   assert.equal(new Set(finished.draws.map(draw => draw.index)).size, 3);
+
+  await t.test('admins can expand and shrink prize sectors without losing recorded spins', async () => {
+    const access = (await admin('overview')).participation;
+    await admin('participacion', { enabled: true, revision: access.revision });
+    const previous = await publicGame('ruleta');
+    const expanded = [...Array(11).fill(prizes[0]), { short: 'Extra', label: 'Premio extra', chance: 100 }];
+    await admin('ruleta/save', { active: true, prizes: expanded, revision: previous.revision });
+    const twelve = await publicGame('ruleta');
+    assert.equal(twelve.prizes.length, 12);
+    const extra = await client('ruleta/spin', {
+      day: twelve.day, revision: twelve.revision, requestId: 'new-sector-spin'
+    }, 'b');
+    assert.equal(extra.result.index, 11);
+    assert.equal(extra.result.label, 'Premio extra');
+    await admin('ruleta/save', { active: true, prizes: [prizes[0], prizes[1]], revision: twelve.revision });
+    assert.equal((await publicGame('ruleta')).prizes.length, 2);
+    assert.deepEqual((await client('ruleta/result', {}, 'b')).result, extra.result);
+  });
 
   await t.test('daily limits preserve prior spins, handle concurrent clicks and reset at midnight', async () => {
     await admin('ruleta/lista/cerrar', { revision: finished.revision });

@@ -266,11 +266,14 @@ function installGames(app, { db, authenticate, route, now = () => new Date() }) 
     if (dailyLimit !== undefined && !dailySpinLimits.includes(dailyLimit)) {
       throw httpError(400, 'Escoge 1, 2 o 3 giros diarios por cliente.');
     }
-    if (typeof active !== 'boolean' || !Array.isArray(prizes) || prizes.length !== defaultPrizes.length ||
+    if (!Array.isArray(prizes) || prizes.length < 2 || prizes.length > 12) {
+      throw httpError(400, 'Configura de 2 a 12 sectores.');
+    }
+    if (typeof active !== 'boolean' ||
       !prizes.every(prize => label(prize?.short, 14) && label(prize.label, 80) &&
         Number.isInteger(prize.chance) && prize.chance >= 0 && prize.chance <= 100) ||
       prizes.reduce((sum, prize) => sum + prize.chance, 0) !== 100) {
-      throw httpError(400, 'Completa los seis resultados y haz que las probabilidades sumen 100 %.');
+      throw httpError(400, 'Completa todos los resultados y haz que las probabilidades sumen 100 %.');
     }
     const values = prizes.map(({ short, label, chance }) => ({ short: short.trim(), label: label.trim(), chance }));
     const ref = roulette();
