@@ -119,9 +119,10 @@ test('publishes an optimized image to the new catalog and hides it without touch
   assert.equal((await catalog()).find(row => row.id === photo.id).title, 'Corte nuevo');
   assert.equal((await post('catalog/photos/retire', { id: photo.id })).status, 200);
   assert.ok(!(await catalog()).some(row => row.id === photo.id));
+  assert.equal((await post('catalog/photos/category', { id: photo.id, category: 'ninos' })).status, 409);
 });
 
-test('permanently deletes an authorized catalog image, handles retries, and preserves pagination', {
+test('changes a catalog category without replacing the image and can still delete it', {
   skip: !process.env.FIRESTORE_EMULATOR_HOST
 }, async t => {
   assert.equal(process.env.GCLOUD_PROJECT, 'demo-guerrero-audit');
@@ -156,10 +157,27 @@ test('permanently deletes an authorized catalog image, handles retries, and pres
   });
   const created = await upload();
   assert.equal(created.status, 200);
-  const { id } = await created.json();
+  const original = await created.json();
+  const { id } = original;
   const otherId = 'a'.repeat(32);
   await db.doc('galleryPhotos/' + otherId).set({ category: 'hombre', title: 'Conservar', active: true,
     createdAt: Timestamp.fromMillis(100), imageUrl: 'https://res.cloudinary.com/drz8epbgr/image/upload/legacy.webp' });
+  const move = (actor, input = { id, category: 'mujer' }) => post('catalog/photos/category', input, actor);
+  assert.equal((await move(null)).status, 401);
+  assert.equal((await move('barber')).status, 403);
+  assert.equal((await move('client')).status, 403);
+  assert.equal((await move('admin', { id, category: 'unknown' })).status, 400);
+  assert.equal((await move('admin', { id: otherId, category: 'mujer' })).status, 400);
+  const moved = await move('admin');
+  assert.deepEqual(moved, { status: 200, body: { id, category: 'mujer' } });
+  assert.deepEqual(await move('admin'), moved);
+  const audit = await db.collection('adminAudit').where('targetId', '==', id).get();
+  assert.deepEqual(audit.docs.filter(doc => doc.get('action') === 'IMAGE_CATEGORY_CHANGED').map(doc => doc.get('details')),
+    [{ previousCategory: 'ninos', category: 'mujer' }]);
+  const updated = (await (await fetch(post.origin + '/api/gallery')).json()).rows.find(photo => photo.id === id);
+  assert.deepEqual(updated, { ...original, category: 'mujer' });
+  assert.deepEqual(await (await upload()).json(), updated);
+  assert.equal(uploadCount, 1);
   const remove = (id, actor) => post('catalog/photos/delete', { id }, actor);
   assert.equal((await remove(id, 'barber')).status, 403);
   assert.equal((await remove(id, 'client')).status, 403);
@@ -168,6 +186,7 @@ test('permanently deletes an authorized catalog image, handles retries, and pres
   assert.equal((await remove(id)).status, 502);
   const ref = db.doc('galleryPhotos/' + id);
   assert.equal((await ref.get()).get('active'), true);
+  assert.equal((await move('admin', { id, category: 'rayas' })).status, 409);
   assert.equal((await upload()).status, 410);
   assert.deepEqual((await remove(id)).body, { success: true });
   assert.deepEqual((await remove(id)).body, { success: true });

@@ -18,6 +18,16 @@ const toPhoto = (id, photo) => ({
   id, category: photo.category, title: photo.title, imageUrl: photo.imageUrl, createdAt: photo.createdAt.toMillis()
 });
 
+function storedPhotoPublicId(photo, id) {
+  const publicId = cloudPublicId(photo.imageUrl, cloudName);
+  // The asset keeps its original folder and URL when the catalog category changes.
+  const folder = publicId.split('/')[2];
+  if (!categories.has(folder) || publicId !== galleryPublicId(folder, id)) {
+    throw httpError(409, 'No se pudo verificar la foto.');
+  }
+  return publicId;
+}
+
 function installPublicGallery(app, { db, route }) {
   app.get('/api/gallery', route(async (req, res) => {
     const photos = db.collection('galleryPhotos');
@@ -155,6 +165,28 @@ function installGalleryAdmin(app, { db, route, env, send }) {
     res.json({ success: true });
   }));
 
+  app.post('/api/admin/catalog/photos/category', route(async (req, res) => {
+    const { id, category } = req.body || {};
+    if (!photoId(id) || !categories.has(category)) throw httpError(400, 'Elige una foto y una categoría válidas.');
+    const ref = db.doc('galleryPhotos/' + id);
+    const audit = db.collection('adminAudit').doc();
+    await db.runTransaction(async tx => {
+      const snapshot = await tx.get(ref);
+      if (!snapshot.exists) throw httpError(404, 'No se encontró la foto.');
+      const photo = snapshot.data();
+      if (photo.active !== true || deletionRequested(photo) || !photo.imageUrl) {
+        throw httpError(409, 'La foto no está disponible para cambiar de categoría.');
+      }
+      storedPhotoPublicId(photo, id);
+      if (photo.category === category) return;
+      tx.update(ref, { category });
+      tx.create(audit, { action: 'IMAGE_CATEGORY_CHANGED', targetId: id, actorId: req.user.uid,
+        actorEmail: req.user.email || '', details: { previousCategory: photo.category, category },
+        source: 'ANDROID', createdAt: FieldValue.serverTimestamp() });
+    });
+    res.json({ id, category });
+  }));
+
   app.post('/api/admin/catalog/photos/delete', route(async (req, res) => {
     const { id } = req.body || {};
     if (!photoId(id)) throw httpError(400, 'Foto inválida.');
@@ -165,10 +197,9 @@ function installGalleryAdmin(app, { db, route, env, send }) {
       const photo = snapshot.data();
       if (photo.deletedAt) return null;
       if (!categories.has(photo.category) || !photo.imageUrl) throw httpError(409, 'La foto no está disponible para eliminar.');
-      const expected = galleryPublicId(photo.category, id);
-      if (cloudPublicId(photo.imageUrl, cloudName) !== expected) throw httpError(409, 'No se pudo verificar la foto.');
+      const verified = storedPhotoPublicId(photo, id);
       if (!photo.deleting) tx.update(ref, { deleting: true });
-      return expected;
+      return verified;
     });
     if (publicId) {
       await destroyPhoto(env, send, publicId);
