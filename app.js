@@ -31,8 +31,8 @@ function createApp(deps = {}) {
   let active = 0;
   const origins = new Set(['https://guerreroba-admin.web.app', 'https://guerreroba-admin.firebaseapp.com', ...(env.ALLOWED_ORIGINS || '').split(',').map(value => value.trim())]);
   app.disable('x-powered-by');
-  // Only these configurations are public. Requests with an ID token use the allowlist below.
-  app.get(['/api/games/participacion', '/api/games/ruleta', '/api/games/ruleta/lista', '/api/games/sorteos'], cors());
+  // Public catalogs and game configurations can be read by any origin.
+  app.get(['/api/services', '/api/games/participacion', '/api/games/ruleta', '/api/games/ruleta/lista', '/api/games/sorteos'], cors());
   app.use(cors({ origin: (origin, cb) => cb(null, !origin || origins.has(origin)), methods: ['GET', 'POST', 'OPTIONS'], allowedHeaders: ['Content-Type', 'Authorization', 'X-Firebase-AppCheck', 'Idempotency-Key'] }));
   app.use(express.json({ limit: '16kb' }));
   app.use((req, res, next) => { res.set('Cache-Control', 'no-store'); next(); });
@@ -41,6 +41,22 @@ function createApp(deps = {}) {
   app.get('/', (req, res) => res.json({ service: 'Guerrero Barber Shop', version: '1.1.0', status: 'running' }));
   app.get('/health', (req, res) => res.json({ status: 'ok', haircutsPerWeek: HAIRCUTS_PER_WEEK }));
   app.get('/api/cortes', (req, res) => res.json({ success: true, total: getHaircutsList().length, cortes: getHaircutsList() }));
+  app.get('/api/services', route(async (req, res) => {
+    const snapshot = await db.collection('services').where('active', '==', true)
+      .select('name', 'description', 'price', 'durationMinutes', 'category').get();
+    const services = snapshot.docs.flatMap(doc => {
+      const { name, description, price, durationMinutes, category } = doc.data();
+      if (typeof name !== 'string' || !name.trim() || !Number.isFinite(price) || price < 0) return [];
+      const service = {
+        id: doc.id, name: name.trim(), price,
+        description: typeof description === 'string' ? description.trim() : '',
+        durationMinutes: Number.isInteger(durationMinutes) && durationMinutes > 0 ? durationMinutes : 0
+      };
+      if (['cortes', 'barba_rostro', 'tratamientos', 'otros'].includes(category)) service.category = category;
+      return [service];
+    });
+    res.json({ services });
+  }));
   const authorize = requireAppCheck => deps.authenticate || authentication({ auth: getAuth(), db, appCheck: getAppCheck(), requireAppCheck });
   installPublicGallery(app, { db, route });
   installAdminRoutes(app, { db, authenticate: authorize(false), route, env, send: deps.fetch || fetch });

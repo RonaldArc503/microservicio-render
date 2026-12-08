@@ -201,3 +201,37 @@ test('changes a catalog category without replacing the image and can still delet
   assert.equal(page.status, 200);
   assert.ok((await page.json()).rows.some(row => row.id === otherId));
 });
+
+test('the public service catalog updates without authentication and omits inactive and internal data', {
+  skip: !process.env.FIRESTORE_EMULATOR_HOST
+}, async t => {
+  assert.equal(process.env.GCLOUD_PROJECT, 'demo-guerrero-audit');
+  const { initializeApp, deleteApp } = require('firebase-admin/app');
+  const { getFirestore } = require('firebase-admin/firestore');
+  const app = initializeApp({ projectId: process.env.GCLOUD_PROJECT }, 'service-catalog-test');
+  const db = getFirestore(app);
+  t.after(() => deleteApp(app));
+  const active = db.doc('services/test-public');
+  const draft = db.doc('services/test-inactive');
+  await active.set({
+    active: true, name: 'Corte con tratamiento', price: 7.50, description: 'Cabello corto',
+    durationMinutes: 30, category: 'cortes', countsAsHaircut: true, internal: 'private fixture'
+  });
+  await draft.set({ active: false, name: 'Borrador', price: 5, category: 'barba_rostro' });
+  const post = await server(t, db);
+  const request = () => fetch(post.origin + '/api/services', { headers: { Origin: 'https://guerrerobarbershopsv.web.app' } });
+  const response = await request();
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('access-control-allow-origin'), '*');
+  assert.equal(response.headers.get('cache-control'), 'no-store');
+  assert.deepEqual(await response.json(), { services: [{
+    id: 'test-public', name: 'Corte con tratamiento', price: 7.50, description: 'Cabello corto',
+    durationMinutes: 30, category: 'cortes'
+  }] });
+  await active.update({ price: 8 });
+  assert.equal((await (await request()).json()).services[0].price, 8);
+  await active.update({ active: false });
+  assert.deepEqual(await (await request()).json(), { services: [] });
+  await active.delete();
+  await draft.delete();
+});
