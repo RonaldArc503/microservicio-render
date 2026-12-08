@@ -2,8 +2,7 @@ const { createHash } = require('node:crypto');
 const express = require('express');
 const { FieldPath, FieldValue, Timestamp } = require('firebase-admin/firestore');
 const { cloudPublicId, documentId, httpError, sign } = require('./security');
-
-const categories = new Set(['hombre', 'mis_cortes', 'mujer', 'ninos', 'destacados_mundial', 'rayas', 'mundial', 'antes_despues']);
+const { installGalleryCategories, installGalleryCategoryAdmin, isCategoryId, readGalleryCategories, requireActiveCategory } = require('./gallery-categories');
 const formats = {
   'image/jpeg': bytes => bytes[0] === 255 && bytes[1] === 216 && bytes.at(-2) === 255 && bytes.at(-1) === 217,
   'image/png': bytes => bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])),
@@ -22,13 +21,14 @@ function storedPhotoPublicId(photo, id) {
   const publicId = cloudPublicId(photo.imageUrl, cloudName);
   // The asset keeps its original folder and URL when the catalog category changes.
   const folder = publicId.split('/')[2];
-  if (!categories.has(folder) || publicId !== galleryPublicId(folder, id)) {
+  if (!isCategoryId(folder) || publicId !== galleryPublicId(folder, id)) {
     throw httpError(409, 'No se pudo verificar la foto.');
   }
   return publicId;
 }
 
 function installPublicGallery(app, { db, route }) {
+  installGalleryCategories(app, { db, route });
   app.get('/api/gallery', route(async (req, res) => {
     const photos = db.collection('galleryPhotos');
     const { after } = req.query;
@@ -39,13 +39,15 @@ function installPublicGallery(app, { db, route }) {
       if (!cursor.exists) throw httpError(400, 'Página inválida.');
       query = query.startAfter(cursor);
     }
-    const snapshot = await query.limit(51).get();
+    const [snapshot, categories] = await Promise.all([
+      query.limit(51).get(), after === undefined ? readGalleryCategories(db) : undefined,
+    ]);
     const page = snapshot.docs.slice(0, 50);
     res.set('Cache-Control', 'public, max-age=20, s-maxage=20');
     res.json({ rows: page.flatMap(doc => {
       const photo = doc.data();
       return photo.active === true ? [toPhoto(doc.id, photo)] : [];
-    }), next: snapshot.size > 50 ? page.at(-1).id : null });
+    }), next: snapshot.size > 50 ? page.at(-1).id : null, ...(categories && { categories }) });
   }));
 }
 
@@ -99,13 +101,14 @@ async function destroyPhoto(env, send, publicId) {
 }
 
 function installGalleryAdmin(app, { db, route, env, send }) {
+  installGalleryCategoryAdmin(app, { db, route });
   const parseImage = express.raw({ type: Object.keys(formats), limit: maxPhotoMb * 1024 * 1024 });
   app.post('/api/admin/catalog/photos', parseImage, route(async (req, res) => {
     const { category, title: rawTitle } = req.query;
     const key = req.get('Idempotency-Key');
     const title = typeof rawTitle === 'string' ? rawTitle.trim() : '';
     const mime = req.get('Content-Type')?.split(';')[0];
-    if (!categories.has(category) || !title || title.length > 100 || !documentId(key)) {
+    if (!isCategoryId(category) || !title || title.length > 100 || !documentId(key)) {
       throw httpError(400, 'Escribe un título, elige categoría y selecciona una foto.');
     }
     if (!Buffer.isBuffer(req.body) || !formats[mime]?.(req.body)) {
@@ -123,6 +126,7 @@ function installGalleryAdmin(app, { db, route, env, send }) {
     const existing = await db.runTransaction(async tx => {
       const stored = await tx.get(ref);
       if (stored.exists) return verify(stored.data());
+      await requireActiveCategory(db, tx, category);
       tx.create(ref, { fingerprint });
       return null;
     });
@@ -167,7 +171,7 @@ function installGalleryAdmin(app, { db, route, env, send }) {
 
   app.post('/api/admin/catalog/photos/category', route(async (req, res) => {
     const { id, category } = req.body || {};
-    if (!photoId(id) || !categories.has(category)) throw httpError(400, 'Elige una foto y una categoría válidas.');
+    if (!photoId(id) || !isCategoryId(category)) throw httpError(400, 'Elige una foto y una categoría válidas.');
     const ref = db.doc('galleryPhotos/' + id);
     const audit = db.collection('adminAudit').doc();
     await db.runTransaction(async tx => {
@@ -179,6 +183,7 @@ function installGalleryAdmin(app, { db, route, env, send }) {
       }
       storedPhotoPublicId(photo, id);
       if (photo.category === category) return;
+      await requireActiveCategory(db, tx, category);
       tx.update(ref, { category });
       tx.create(audit, { action: 'IMAGE_CATEGORY_CHANGED', targetId: id, actorId: req.user.uid,
         actorEmail: req.user.email || '', details: { previousCategory: photo.category, category },
@@ -196,7 +201,7 @@ function installGalleryAdmin(app, { db, route, env, send }) {
       if (!snapshot.exists) throw httpError(404, 'No se encontró la foto.');
       const photo = snapshot.data();
       if (photo.deletedAt) return null;
-      if (!categories.has(photo.category) || !photo.imageUrl) throw httpError(409, 'La foto no está disponible para eliminar.');
+      if (!isCategoryId(photo.category) || !photo.imageUrl) throw httpError(409, 'La foto no está disponible para eliminar.');
       const verified = storedPhotoPublicId(photo, id);
       if (!photo.deleting) tx.update(ref, { deleting: true });
       return verified;

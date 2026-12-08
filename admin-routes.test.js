@@ -34,6 +34,49 @@ test('legacy gallery mutation routes are disabled for administrators', async t =
   }
 });
 
+test('manages category availability and preserves photos under their stable category id', {
+  skip: !process.env.FIRESTORE_EMULATOR_HOST
+}, async t => {
+  assert.equal(process.env.GCLOUD_PROJECT, 'demo-guerrero-audit');
+  const { initializeApp, deleteApp } = require('firebase-admin/app');
+  const { getFirestore } = require('firebase-admin/firestore');
+  const app = initializeApp({ projectId: process.env.GCLOUD_PROJECT }, 'gallery-category-test');
+  const db = getFirestore(app);
+  const settings = db.doc('gallerySettings/categories');
+  t.after(async () => { await settings.delete(); await deleteApp(app); });
+  const env = { CLOUDINARY_CLOUD_NAME: 'x5mkmw7u', CLOUDINARY_API_KEY: 'test',
+    CLOUDINARY_API_SECRET: 'test', CLOUDINARY_UPLOAD_PRESET: 'test' };
+  const post = await server(t, db, { env, fetch: async (_url, { body }) => Response.json({
+    public_id: body.get('public_id'), asset_folder: body.get('asset_folder'), version: 123, format: 'webp',
+  }) });
+  const directory = async () => (await (await fetch(post.origin + '/api/gallery/categories')).json()).categories;
+  assert.ok((await directory()).some(row => row.id === 'rizados' && row.active));
+  assert.deepEqual((await (await fetch(post.origin + '/api/gallery')).json()).categories, await directory());
+  const create = { action: 'create', name: 'Rizos de prueba' };
+  assert.equal((await post('catalog/categories', create, 'barber')).status, 403);
+  assert.equal((await post('catalog/categories', create)).status, 200);
+  const id = 'rizos_de_prueba';
+  const rename = { action: 'rename', id, name: 'Rizos personalizados' };
+  assert.equal((await post('catalog/categories', rename)).status, 200);
+  const input = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aOhQAAAAASUVORK5CYII=', 'base64');
+  const key = crypto.randomUUID();
+  const upload = (idempotencyKey = key) => fetch(post.origin + '/api/admin/catalog/photos?category=' + id + '&title=Prueba', {
+    method: 'POST', body: input, headers: { Authorization: 'Bearer admin', 'Content-Type': 'image/png', 'Idempotency-Key': idempotencyKey },
+  });
+  const response = await upload();
+  assert.equal(response.status, 200);
+  const photo = await response.json();
+  const availability = { action: 'availability', id, active: false };
+  assert.equal((await post('catalog/categories', availability)).status, 200);
+  assert.equal((await upload(crypto.randomUUID())).status, 409);
+  assert.deepEqual(await (await upload()).json(), photo);
+  assert.equal((await db.doc('galleryPhotos/' + photo.id).get()).get('category'), id);
+  assert.equal((await directory()).find(row => row.id === id).active, false);
+  assert.equal((await post('catalog/categories', { ...availability, active: true })).status, 200);
+  assert.deepEqual((await directory()).find(row => row.id === id), { id, name: rename.name, active: true });
+  await db.doc('galleryPhotos/' + photo.id).delete();
+});
+
 test('admin movements and moderation operate on the local Firestore emulator', {
   skip: !process.env.FIRESTORE_EMULATOR_HOST
 }, async t => {
